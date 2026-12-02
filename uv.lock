@@ -84,6 +84,7 @@ dependencies = [
     { name = "numpy" },
     { name = "polars" },
     { name = "pyarrow" },
+    { name = "rich" },
     { name = "zstandard" },
 ]
 
@@ -95,6 +96,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "polars", specifier = ">=2.2.0" },
     { name = "pyarrow", specifier = ">=26.0.1" },
+    { name = "rich", specifier = ">=15.0.0" },
     { name = "zstandard", specifier = ">=0.26.0" },
 ]
 
