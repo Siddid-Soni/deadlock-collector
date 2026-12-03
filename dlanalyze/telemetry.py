@@ -1,0 +1,372 @@
+"""Stage 2 telemetry → enemy_threat_profiles / player_playstyle / encounters (incremental per match_id).
+
+Stage-1-only matches still get playstyle rows (phase "all": soul-spend ratio at 15 m from the Valve item history and
+first-maxed ability from the ability-unlock history); telemetry columns are null for them (`has_telemetry=false`).
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import polars as pl
+
+from . import config as C
+from . import io
+from . import taxonomy as T
+
+OUT = {"threat": C.ANALYSIS / "enemy_threat_profiles.parquet",
+       "playstyle": C.ANALYSIS / "_playstyle_raw.parquet",
+       "encounters": C.ANALYSIS / "encounters.parquet",
+       "raw_threat": C.ANALYSIS / "_threat_raw.parquet"}
+TELEMETRY_VERSION = 1
+ENC_VISIBLE_MAX_M = 60     # an enemy shown on the minimap only opens an encounter inside sniper range
+ENC_GAP_S = 3              # a pair's window re-opens after ≥ 3 s with the condition false
+FIGHT_GAP_S = 6.0
+
+
+def _phase_expr(col: str) -> pl.Expr:
+    e = pl.lit(None, pl.String)
+    for lo, hi, name in reversed(C.PHASES):
+        e = pl.when((pl.col(col) >= lo) & (pl.col(col) < hi)).then(pl.lit(name)).otherwise(e)
+    return e
+
+
+# ── per-match threat raw rates ───────────────────────────────────────────────────────────────────────────────
+def _burst(sp: pl.DataFrame) -> pl.DataFrame:
+    if sp.is_empty():
+        return pl.DataFrame(schema={"attacker_id": pl.UInt32, "burst_dmg": pl.Float64, "burst_n": pl.UInt32})
+    sp = sp.with_columns(t_ms=(pl.col("t_sec") * 1000).cast(pl.Int64)).sort("attacker_id", "victim_id", "t_ms")
+    win = sp.rolling(index_column="t_ms", period=f"{int(C.BURST_WINDOW_S * 1000)}i",
+                     group_by=["attacker_id", "victim_id"]).agg(win=pl.col("dmg").sum())
+    sp = sp.with_columns(win=win["win"])
+    fl = sp.filter((pl.col("dmg") >= C.BURST_SINGLE) | (pl.col("win") >= C.BURST_WINDOW))
+    if fl.is_empty():
+        return pl.DataFrame(schema={"attacker_id": pl.UInt32, "burst_dmg": pl.Float64, "burst_n": pl.UInt32})
+    fl = fl.with_columns(new=(pl.col("t_ms").diff().over("attacker_id", "victim_id").fill_null(10**9)
+                              > C.BURST_WINDOW_S * 1000).cast(pl.Int32))
+    fl = fl.with_columns(ep=pl.col("new").cum_sum().over("attacker_id", "victim_id"))
+    ep = fl.group_by("attacker_id", "victim_id", "ep").agg(d=pl.max_horizontal("dmg", "win").max())
+    return ep.group_by("attacker_id").agg(burst_dmg=pl.col("d").sum().cast(pl.Float64),
+                                          burst_n=pl.len().cast(pl.UInt32))
+
+
+def _dot(sp: pl.DataFrame) -> pl.DataFrame:
+    small = sp.filter(pl.col("dmg") <= C.DOT_MAX_HIT).sort("attacker_id", "victim_id", "ability_id", "t_sec")
+    if small.is_empty():
+        return pl.DataFrame(schema={"attacker_id": pl.UInt32, "dot_dmg": pl.Float64})
+    g = ["attacker_id", "victim_id", "ability_id"]
+    small = small.with_columns(seg=(pl.col("t_sec").diff().over(g).fill_null(1e9) > C.DOT_MAX_GAP_S)
+                               .cast(pl.Int32).cum_sum().over(g))
+    seg = small.group_by(g + ["seg"]).agg(span=pl.col("t_sec").max() - pl.col("t_sec").min(), n=pl.len(),
+                                          d=pl.col("dmg").sum())
+    seg = seg.filter((pl.col("span") >= C.DOT_MIN_SPAN_S) & (pl.col("n") >= 3))
+    return seg.group_by("attacker_id").agg(dot_dmg=pl.col("d").sum().cast(pl.Float64))
+
+
+def _cc(st: pl.DataFrame, dmg: pl.DataFrame) -> pl.DataFrame:
+    cc = st.filter((pl.col("active_mod_flags") & C.HARD_CC_MASK) != 0).select(
+        "account_id", t=pl.col("t_sec").cast(pl.Int32))
+    if cc.is_empty() or dmg.is_empty():
+        return pl.DataFrame(schema={"attacker_id": pl.UInt32, "cc_s": pl.Float64})
+    hits = dmg.select("attacker_id", "victim_id", ts=pl.col("t_sec").floor().cast(pl.Int32)).unique()
+    hits = pl.concat([hits.with_columns(t=pl.col("ts") + k) for k in (0, 1, 2)]).select(
+        "attacker_id", "victim_id", "t").unique()
+    j = cc.join(hits, left_on=["account_id", "t"], right_on=["victim_id", "t"])
+    j = j.with_columns(w=1.0 / pl.len().over("account_id", "t"))
+    return j.group_by("attacker_id").agg(cc_s=pl.col("w").sum())
+
+
+def _mobility_sustain(st: pl.DataFrame, dmg: pl.DataFrame) -> pl.DataFrame:
+    s = st.sort("account_id", "t_sec").with_columns(
+        x=pl.col("x").cast(pl.Float64), y=pl.col("y").cast(pl.Float64), z=pl.col("z").cast(pl.Float64))
+    s = s.with_columns(
+        prev_alive=pl.col("alive").shift(1).over("account_id").fill_null(False),
+        dt=pl.col("t_sec").cast(pl.Int32).diff().over("account_id"),
+        dxy=((pl.col("x").diff() ** 2 + pl.col("y").diff() ** 2).sqrt()).over("account_id"),
+        dhp=pl.col("hp_pct").cast(pl.Int16).diff().over("account_id"),
+        floor=pl.col("z").rolling_min(window_size=5, center=True, min_samples=1).over("account_id"),
+    )
+    tdmg = (pl.concat([dmg.select(account_id="attacker_id", ts=pl.col("t_sec").floor().cast(pl.Int32)),
+                       dmg.select(account_id="victim_id", ts=pl.col("t_sec").floor().cast(pl.Int32))])
+            .unique())
+    incombat = pl.concat([tdmg.with_columns(t=pl.col("ts") + k) for k in range(C.COMBAT_MEMORY_S + 1)]).select(
+        "account_id", "t").unique().with_columns(ic=pl.lit(True))
+    s = s.with_columns(t=pl.col("t_sec").cast(pl.Int32)).join(incombat, on=["account_id", "t"], how="left")
+    ok = pl.col("alive") & pl.col("prev_alive") & (pl.col("dt") == 1)
+    return s.group_by("account_id").agg(
+        alive_s=pl.col("alive").sum(),
+        air_s=(pl.col("alive") & ((pl.col("z") - pl.col("floor")) > C.AIRBORNE_U)).sum(),
+        speed_bursts=(ok & (pl.col("dxy") > C.SPEED_BURST_U) & (pl.col("dxy") < C.TELEPORT_U)).sum(),
+        heal_pct=pl.when(ok & pl.col("ic").fill_null(False) & (pl.col("dhp") > 0)).then(pl.col("dhp"))
+        .otherwise(0).sum().cast(pl.Float64),
+    )
+
+
+def threat_raw(mid: int, st: pl.DataFrame, cb: pl.DataFrame, duration_s: float) -> pl.DataFrame:
+    dmg = cb.filter(~pl.col("is_kill") & pl.col("attacker_id").is_not_null() & (pl.col("dmg") > 0))
+    mins = max(duration_s / 60.0, 1.0)
+    players = st.select("account_id", "hero_id", "team").unique("account_id")
+    by = dmg.group_by("attacker_id").agg(
+        gun=pl.col("dmg").filter(pl.col("dmg_type") == C.DMG_GUN).sum().cast(pl.Float64),
+        melee=pl.col("dmg").filter(pl.col("dmg_type") == C.DMG_MELEE).sum().cast(pl.Float64),
+        spirit=pl.col("dmg").filter(pl.col("dmg_type") == C.DMG_SPIRIT).sum().cast(pl.Float64))
+    sp = dmg.filter(pl.col("dmg_type") == C.DMG_SPIRIT)
+    ms = _mobility_sustain(st, dmg)
+    df = (players.join(by, left_on="account_id", right_on="attacker_id", how="left")
+          .join(_burst(sp), left_on="account_id", right_on="attacker_id", how="left")
+          .join(_dot(sp), left_on="account_id", right_on="attacker_id", how="left")
+          .join(_cc(st, dmg), left_on="account_id", right_on="attacker_id", how="left")
+          .join(ms, on="account_id", how="left").fill_null(0))
+    alive_m = (pl.col("alive_s").cast(pl.Float64) / 60).clip(lower_bound=1.0)
+    return df.select(
+        pl.lit(mid, pl.UInt64).alias("match_id"), "account_id", "hero_id", "team",
+        raw_gun_sustained=pl.col("gun") / mins, raw_melee_pressure=pl.col("melee") / mins,
+        raw_spirit_burst=pl.col("burst_dmg") / mins, raw_spirit_tick_dot=pl.col("dot_dmg") / mins,
+        raw_hard_cc_lockdown=pl.col("cc_s") / mins,
+        air_frac=pl.col("air_s") / pl.col("alive_s").clip(lower_bound=1),
+        bursts_pm=pl.col("speed_bursts") / alive_m,
+        raw_sustain_heal=pl.col("heal_pct") / alive_m,
+        spirit_pm=pl.col("spirit") / mins, burst_episodes=pl.col("burst_n"),
+    ).with_columns(raw_mobility_airborne=0.5 * pl.col("air_frac") / 0.25 + 0.5 * pl.col("bursts_pm") / 6.0)
+
+
+def normalise(raw: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
+    caps = {}
+    for ax in C.THREAT_AXES:
+        col = raw[f"raw_{ax}"]
+        p90 = float(col.quantile(0.9)) if raw.height >= 60 else None
+        caps[ax] = max(p90, 1e-6) if p90 else C.THREAT_CAPS[ax]
+    out = raw.with_columns([(pl.col(f"raw_{ax}") / caps[ax]).clip(0, 1).round(4).alias(ax) for ax in C.THREAT_AXES])
+    return out, caps
+
+
+# ── per-match playstyle + encounters ─────────────────────────────────────────────────────────────────────────
+def _inventory_intervals(ie: pl.DataFrame) -> pl.DataFrame:
+    """(account_id, item_id, t_in, t_out) from item_events; t_out = next removal of that item, else +inf."""
+    acq = ie.filter(pl.col("action").is_in(["buy", "upgrade"])).select("account_id", "item_id", t_in="t_sec")
+    rem = ie.filter(pl.col("action").is_in(["sell", "consumed", "sell_derived", "consumed_derived"])).select(
+        "account_id", "item_id", t_out="t_sec").sort("t_out")
+    acq = acq.sort("t_in")
+    j = acq.join_asof(rem, left_on="t_in", right_on="t_out", by=["account_id", "item_id"], strategy="forward",
+                      check_sortedness=False)
+    return j.with_columns(t_out=pl.col("t_out").fill_null(1e9))
+
+
+def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: pl.DataFrame
+                             ) -> tuple[pl.DataFrame, pl.DataFrame]:
+    dmg = cb.filter(~pl.col("is_kill") & pl.col("attacker_id").is_not_null() & (pl.col("dmg") > 0))
+    kills = cb.filter(pl.col("is_kill"))
+    pos = st.select("account_id", "hero_id", "team", t=pl.col("t_sec").cast(pl.Int32), x=pl.col("x").cast(pl.Float64),
+                    y=pl.col("y").cast(pl.Float64), z=pl.col("z").cast(pl.Float64), yaw=pl.col("yaw").cast(pl.Float64),
+                    hp="hp_pct", alive="alive", vis="enemy_visible", nw="net_worth")
+    alive = pos.filter(pl.col("alive"))
+    dist = lambda a, b: ((pl.col(f"x{a}") - pl.col(f"x{b}")) ** 2 + (pl.col(f"y{a}") - pl.col(f"y{b}")) ** 2
+                         + (pl.col(f"z{a}") - pl.col(f"z{b}")) ** 2).sqrt()
+
+    # isolation: nearest alive teammate > 40 m
+    a2 = alive.select("t", "team", "account_id", "x", "y", "z")
+    tm = a2.join(a2, on=["t", "team"], suffix="_o").filter(pl.col("account_id") != pl.col("account_id_o"))
+    near = tm.with_columns(d=dist("", "_o")).group_by("account_id", "t").agg(dmin=pl.col("d").min())
+    iso = alive.select("account_id", "t").join(near, on=["account_id", "t"], how="left").with_columns(
+        isolated=pl.col("dmin").is_null() | (pl.col("dmin") > C.m(C.ISOLATION_M)), phase=_phase_expr("t"))
+
+    # engage range + flank angle on every damage instance
+    d = dmg.with_columns(t=pl.col("t_sec").floor().cast(pl.Int32))
+    pa = alive.select("account_id", "t", xa="x", ya="y", za="z")
+    pv = alive.select("account_id", "t", xv="x", yv="y", zv="z", yawv="yaw")
+    d = (d.join(pa, left_on=["attacker_id", "t"], right_on=["account_id", "t"])
+         .join(pv, left_on=["victim_id", "t"], right_on=["account_id", "t"]))
+    ang = (pl.arctan2(pl.col("ya") - pl.col("yv"), pl.col("xa") - pl.col("xv")).degrees() - pl.col("yawv"))
+    d = d.with_columns(rng_m=dist("a", "v") / C.U_PER_M,
+                       flank=((ang % 360 + 360) % 360).map_elements(lambda a: 360 - a if a > 180 else a,
+                                                                     return_dtype=pl.Float64),
+                       phase=_phase_expr("t"))
+
+    # fights → entry delay
+    ev = dmg.select("t_sec", "attacker_id", "victim_id").sort("t_sec")
+    ev = ev.with_columns(fight=(pl.col("t_sec").diff().fill_null(1e9) > FIGHT_GAP_S).cast(pl.Int32).cum_sum())
+    fsum = ev.group_by("fight").agg(t0=pl.col("t_sec").min(), n=pl.concat_list("attacker_id", "victim_id").list.explode()
+                                    .n_unique())
+    first = ev.group_by("fight", "attacker_id").agg(t1=pl.col("t_sec").min())
+    entry = first.join(fsum.filter(pl.col("n") >= 3), on="fight").with_columns(
+        delay=pl.col("t1") - pl.col("t0"), phase=_phase_expr("t0")).rename({"attacker_id": "account_id"})
+
+    # damage / deaths per phase
+    dk = dmg.with_columns(phase=_phase_expr("t_sec")).group_by("attacker_id", "phase").agg(
+        dmg=pl.col("dmg").sum()).rename({"attacker_id": "account_id"})
+    dd = kills.with_columns(phase=_phase_expr("t_sec")).group_by("victim_id", "phase").agg(
+        deaths=pl.len()).rename({"victim_id": "account_id"})
+
+    def per_phase(df, aggs, key="account_id"):
+        a = df.group_by(key, "phase").agg(aggs)
+        b = df.group_by(key).agg(aggs).with_columns(phase=pl.lit("all"))
+        return pl.concat([a, b.select(a.columns)])
+
+    ps = per_phase(iso, [pl.col("isolated").mean().alias("isolation_rate"), pl.len().alias("alive_s")])
+    ps = ps.join(per_phase(d.rename({"attacker_id": "account_id"}),
+                           [pl.col("rng_m").median().alias("engage_range_m"),
+                            pl.col("flank").median().alias("flank_angle_deg")]), on=["account_id", "phase"], how="left")
+    ps = ps.join(per_phase(entry, [pl.col("delay").mean().alias("entry_delay_s"), pl.len().alias("fights")]),
+                 on=["account_id", "phase"], how="left")
+    ps = ps.join(per_phase(dk, [pl.col("dmg").sum().alias("hero_dmg")]), on=["account_id", "phase"], how="left")
+    ps = ps.join(per_phase(dd, [pl.col("deaths").sum().alias("deaths")]), on=["account_id", "phase"], how="left")
+    ps = ps.with_columns(pl.lit(mid, pl.UInt64).alias("match_id"), pl.col("hero_dmg").fill_null(0),
+                         pl.col("deaths").fill_null(0), pl.col("fights").fill_null(0))
+
+    # encounters (A = perspective player, B = enemy)
+    ok = alive.filter(pl.col("hp") >= C.ENC_MIN_HP)
+    A = ok.select("t", "account_id", "hero_id", "team", "x", "y", "z", "nw", "hp")
+    B = ok.select("t", "account_id", "hero_id", "team", "x", "y", "z", "nw", "hp", "vis")
+    pr = A.join(B, on="t", suffix="_b").filter(pl.col("team") != pl.col("team_b")).with_columns(dist=dist("", "_b"))
+    pr = pr.filter((pl.col("dist") <= C.m(C.ENC_RANGE_M))
+                   | (pl.col("vis") & (pl.col("dist") <= C.m(ENC_VISIBLE_MAX_M)))).sort("account_id", "account_id_b", "t")
+    pr = pr.with_columns(start=(pl.col("t").diff().over("account_id", "account_id_b").fill_null(999) > ENC_GAP_S))
+    enc = pr.filter(pl.col("start")).select(
+        "t", "account_id", "hero_id", "team", "account_id_b", "hero_id_b", "dist", "hp", "hp_b",
+        soul_diff=pl.col("nw").cast(pl.Int64) - pl.col("nw_b").cast(pl.Int64))
+    if enc.is_empty():
+        return ps, pl.DataFrame()
+    # numbers within 30 m of A
+    cnt = (enc.select("t", "account_id", "account_id_b", "team").join(
+        alive.select("t", "team", xo="x", yo="y", zo="z"), on="t", suffix="_o")
+        .join(alive.select("t", "account_id", xa="x", ya="y", za="z"), on=["t", "account_id"])
+        .with_columns(dd=dist("a", "o"))
+        .filter(pl.col("dd") <= C.m(C.NUMBERS_RANGE_M))
+        .group_by("t", "account_id", "account_id_b").agg(
+            n_ally=(pl.col("team_o") == pl.col("team")).sum(), n_enemy=(pl.col("team_o") != pl.col("team")).sum()))
+    enc = enc.join(cnt, on=["t", "account_id", "account_id_b"], how="left").with_columns(
+        n_ally=pl.col("n_ally").fill_null(1).clip(lower_bound=1), n_enemy=pl.col("n_enemy").fill_null(0))
+    enc = enc.with_columns(numbers=pl.when((pl.col("n_ally") == 1) & (pl.col("n_enemy") <= 1)).then(pl.lit("1v1"))
+                           .when(pl.col("n_ally") > pl.col("n_enemy")).then(pl.lit("2v1_adv"))
+                           .when(pl.col("n_ally") < pl.col("n_enemy")).then(pl.lit("1v2_disadv"))
+                           .otherwise(pl.lit("teamfight")))
+    # outcomes in [t0, t0+5] / [t0, t0+10]
+    dd_ = dmg.select("attacker_id", "victim_id", "t_sec", "dmg")
+    base = enc.select("t", "account_id", "account_id_b")
+    out_ = (base.join(dd_, left_on="account_id", right_on="attacker_id")
+            .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
+            .group_by("t", "account_id", "account_id_b").agg(
+                d_out=pl.col("dmg").sum(),
+                engaged=((pl.col("victim_id") == pl.col("account_id_b")) & (pl.col("t_sec") < pl.col("t") + C.ENGAGE_S)).any(),
+                t_first=pl.col("t_sec").filter(pl.col("victim_id") == pl.col("account_id_b")).min()))
+    in_ = (base.join(dd_, left_on="account_id", right_on="victim_id")
+           .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
+           .group_by("t", "account_id", "account_id_b").agg(d_in=pl.col("dmg").sum()))
+    kk = kills.select("attacker_id", "victim_id", "t_sec")
+    died = (base.join(kk, left_on="account_id", right_on="victim_id")
+            .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
+            .group_by("t", "account_id", "account_id_b").agg(died_10s=pl.lit(True)))
+    killed = (base.join(kk, left_on="account_id", right_on="attacker_id")
+              .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
+              .group_by("t", "account_id", "account_id_b").agg(kill_10s=pl.lit(True)))
+    k3 = ["t", "account_id", "account_id_b"]
+    enc = (enc.join(out_, on=k3, how="left").join(in_, on=k3, how="left").join(died, on=k3, how="left")
+           .join(killed, on=k3, how="left")
+           .with_columns(pl.col("d_out").fill_null(0), pl.col("d_in").fill_null(0),
+                         pl.col("engaged").fill_null(False), pl.col("died_10s").fill_null(False),
+                         pl.col("kill_10s").fill_null(False)))
+    enc = enc.with_columns(
+        trade_eff_10s=pl.when(pl.col("d_out") + pl.col("d_in") > 0)
+        .then(pl.col("d_out") / (pl.col("d_out") + pl.col("d_in"))),
+        engage_delay_s=pl.col("t_first") - pl.col("t"))
+    # item snapshots
+    iv = _inventory_intervals(ie)
+    snap = lambda who, name: (enc.select("t", "account_id", "account_id_b", key=pl.col(who))
+                              .join(iv, left_on="key", right_on="account_id")
+                              .filter((pl.col("t_in") <= pl.col("t")) & (pl.col("t_out") > pl.col("t")))
+                              .group_by(k3).agg(pl.col("item_id").unique().sort().alias(name)))
+    enc = enc.join(snap("account_id", "items_a"), on=k3, how="left").join(snap("account_id_b", "items_b"), on=k3,
+                                                                           how="left")
+    enc = enc.with_columns(pl.lit(mid, pl.UInt64).alias("match_id"), phase=_phase_expr("t"),
+                           dist_m=(pl.col("dist") / C.U_PER_M).round(1)).drop("dist", "t_first")
+    return ps, enc.rename({"t": "t_sec", "account_id_b": "enemy_account_id", "hero_id_b": "enemy_hero_id",
+                           "hp": "hp_a", "hp_b": "hp_b"})
+
+
+# ── Stage-1 playstyle (all players) ──────────────────────────────────────────────────────────────────────────
+def stage1_playstyle() -> pl.DataFrame:
+    tax = T.taxonomy()
+    slot = {k: v["slot_type"] for k, v in tax.items()}
+    cost = {k: v["cost"] for k, v in tax.items()}
+    for cv in io.asset_versions():           # items not in the latest shop: fall back to that patch's items.json
+        for k, v in io.upgrade_items(cv).items():
+            slot.setdefault(k, v.get("item_slot_type"))
+            cost.setdefault(k, int(v.get("cost") or 0))
+    b = io.stage1_upgrade_buys().filter(pl.col("t_buy") <= 900).with_columns(
+        slot=pl.col("item_id").replace_strict(slot, default=None, return_dtype=pl.String),
+        cost=pl.col("item_id").replace_strict(cost, default=0, return_dtype=pl.Int64))
+    # owned at 15:00 (bought ≤ 900 s, not sold/consumed before 900 s)
+    b = b.filter(pl.col("t_gone").is_null() | (pl.col("t_gone") > 900))
+    sp = b.group_by("match_id", "account_id").agg(
+        [pl.col("cost").filter(pl.col("slot") == s).sum().alias(f"spend15_{s}") for s in ("weapon", "vitality", "spirit")])
+    tot = pl.sum_horizontal("spend15_weapon", "spend15_vitality", "spend15_spirit")
+    sp = sp.with_columns([(pl.col(f"spend15_{s}") / tot).round(3).alias(f"spend15_{s}_ratio")
+                          for s in ("weapon", "vitality", "spirit")])
+    ab = io.stage1_ability_points().filter(pl.col("level") == 3).sort("t_sec").group_by(
+        "match_id", "account_id").agg(first_maxed_ability=pl.col("ability_id").first(),
+                                      first_maxed_t=pl.col("t_sec").first())
+    p = io.stage1_players().select("match_id", "account_id", "hero_id", "team", "client_version", "pool_tier")
+    return p.join(sp, on=["match_id", "account_id"], how="left").join(ab, on=["match_id", "account_id"], how="left")
+
+
+# ── driver ───────────────────────────────────────────────────────────────────────────────────────────────────
+def _existing(name: str) -> pl.DataFrame | None:
+    return pl.read_parquet(OUT[name]) if OUT[name].exists() else None
+
+
+def run(rebuild: bool = False, log=print) -> dict:
+    C.ensure_dirs()
+    matches = io.stage2("matches")
+    ids = set(matches["match_id"].to_list()) if matches.height else set()
+    prev = {k: (None if rebuild else _existing(k)) for k in ("raw_threat", "playstyle", "encounters")}
+    done = set(prev["raw_threat"]["match_id"].to_list()) if prev["raw_threat"] is not None else set()
+    todo = sorted(ids - done)
+    log(f"[telemetry] {len(ids)} Stage 2 matches committed, {len(done & ids)} cached, {len(todo)} new")
+    st_all, cb_all, ie_all = io.stage2("state_1hz"), io.stage2("combat_events"), io.stage2("item_events")
+    raws, pss, encs = [], [], []
+    for mid in todo:
+        st = st_all.filter(pl.col("match_id") == mid)
+        cb = cb_all.filter(pl.col("match_id") == mid)
+        ie = ie_all.filter(pl.col("match_id") == mid) if ie_all.height else ie_all
+        dur = float(matches.filter(pl.col("match_id") == mid)["duration_s"][0])
+        raws.append(threat_raw(mid, st, cb, dur))
+        ps, enc = playstyle_and_encounters(mid, st, cb, ie)
+        pss.append(ps)
+        if enc.height:
+            encs.append(enc)
+    cat = lambda old, new: pl.concat(([old] if old is not None else []) + new, how="diagonal_relaxed") \
+        if (old is not None or new) else None
+    raw = cat(prev["raw_threat"], raws)
+    ps2 = cat(prev["playstyle"], pss)
+    enc = cat(prev["encounters"], encs)
+    for name, df in (("raw_threat", raw), ("playstyle", ps2), ("encounters", enc)):
+        if df is not None:
+            io.write_parquet(df.filter(pl.col("match_id").is_in(list(ids))), OUT[name])
+    rep = {"stage2_matches": len(ids), "new": len(todo)}
+    if raw is not None:
+        thr, caps = normalise(raw)
+        io.write_parquet(thr.with_columns(telemetry_version=pl.lit(TELEMETRY_VERSION, pl.UInt8)), OUT["threat"])
+        rep |= {"threat_rows": thr.height, "caps": {k: round(v, 2) for k, v in caps.items()}}
+    # merged playstyle table: Stage 1 base for every player + telemetry phases where available
+    s1 = stage1_playstyle()
+    rows = [s1.with_columns(phase=pl.lit("all"))]
+    if ps2 is not None:
+        tele = ps2.with_columns(hero_dmg_pm=pl.col("hero_dmg") / (pl.col("alive_s").cast(pl.Float64) / 60).clip(lower_bound=1))
+        allrow = s1.join(tele.filter(pl.col("phase") == "all").drop("phase"), on=["match_id", "account_id"], how="left")
+        ph = s1.select("match_id", "account_id", "hero_id", "team", "client_version", "pool_tier").join(
+            tele.filter(pl.col("phase") != "all"), on=["match_id", "account_id"], how="inner")
+        rows = [allrow.with_columns(phase=pl.lit("all")), ph]
+    play = pl.concat(rows, how="diagonal_relaxed").with_columns(
+        has_telemetry=pl.col("match_id").is_in(list(ids)))
+    io.write_parquet(play, C.ANALYSIS / "player_playstyle.parquet")
+    rep |= {"playstyle_rows": play.height, "encounters": enc.height if enc is not None else 0}
+    return rep
+
+
+def empirical_hero_threats() -> dict[int, dict]:
+    if not OUT["threat"].exists():
+        return {}
+    thr = pl.read_parquet(OUT["threat"])
+    agg = thr.group_by("hero_id").agg([pl.col(ax).mean() for ax in C.THREAT_AXES] + [pl.len().alias("n")])
+    return {int(r["hero_id"]): {"n": int(r["n"]), "vec": {ax: float(r[ax]) for ax in C.THREAT_AXES}}
+            for r in agg.iter_rows(named=True)}
