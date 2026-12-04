@@ -75,3 +75,132 @@ The HTTP body is decompressed as it streams, straight into `/dev/shm/dlcollect-*
 never written. If tmpfs is missing or short on space, a temp dir is used instead. A `finally` block unlinks `<id>.dem.bz2`
 and `<id>.dem` for every match. Each run ends by scanning the temp dirs and `--out-dir` for `*.dem`/`*.dem.bz2`, and
 exits non-zero if any are found.
+
+## Analysis layer (`dlanalyze/`, `analyze.py`, `query.py`) → `data/analysis/` (gitignored)
+
+```bash
+uv run analyze.py taxonomy --export        # grounded item/hero fact sheets → jobs/taxonomy/<cv>/ (harness agents answer)
+uv run analyze.py all                      # taxonomy ingest → telemetry → EQS → attribution ingest (incremental)
+uv run analyze.py attribute --estimate-cost
+uv run analyze.py attribute --export --limit 60 --escalate-unusual   # Pre-Buy Evidence Packets → jobs/attribution/
+uv run analyze.py attribute --ingest       # validate + upsert buy_attributions.parquet
+uv run analyze.py jobs                     # job files still awaiting an agent, with the exact agent prompt
+uv run query.py --hero Haze --enemies "Seven,Abrams,Lady Geist,Warden,Dynamo,Vindicta" \
+    --lane Seven,Abrams --fed "Seven:Toxic Bullets+Unstoppable" --state even [--no-noob-mode] [--k 20] \
+    [--min-matches 8] [--json]
+```
+
+**No Anthropic API calls.** The three LLM steps (item taxonomy, hero threat priors, buy attribution) are run by
+Claude Code harness subagents. `export` writes self-contained job files: instructions, vocab, output schema, the
+facts, and the `result_path` to write. A subagent (Haiku for routine work; Sonnet for `--escalate-unusual` packets)
+reads one file and writes a JSON array. `ingest` validates every record:
+
+* taxonomy: buckets/tax ⊆ vocab; slot/tier/cost always come from `items.json`
+* attribution: keys match the packet; target heroes ∈ that match's enemies; probabilities 0–1 and summing ≤ 1;
+  buckets ⊆ vocab
+
+Invalid or missing taxonomy records fall back to a deterministic keyword heuristic (`source: "heuristic"`).
+Attribution is upserted on `(match_id, account_id, item_id, buy_time_s)`, and re-exports skip ingested keys.
+`--haiku-model/--sonnet-model` are the model labels written into the job names.
+
+Rules enforced in `dlanalyze/io.py`:
+
+* Stage 1 and Stage 2 items are filtered to `items.json` `type=="upgrade"`.
+* `ability_events` keeps the earliest `t_sec` per `(match_id, account_id, ability_id, level)`.
+* Stage 2 = `data/stage2` ∪ `data/dryrun/stage2`, and a match counts only once its `matches` row exists.
+* `*.tmp` files are never read, and a re-scan runs if compaction swaps files mid-read. This makes it safe to run
+  while the collector is writing.
+* Pools: `tier1_strict` = `player_badge ≥ 111`; `tier2_fallback` = name-linked leaderboard account with badge < 111.
+  The second is used only when Tier 1 has fewer than `--min-matches` rows with Sim ≥ 0.70, or its top-K mean
+  Sim < 0.70.
+* Wins and losses are never used.
+
+Verified units (dry-run replay):
+
+* **1 m = 39.37 world units** (Source 2 inches). Flat-ground speed median 247 u/s vs 264 u/s predicted for
+  6.7 m/s; melee hits land at a median 198 u (5.0 m).
+* `dmg_type`:
+
+  | value | meaning | median hit |
+  |---|---|---|
+  | 1 | gun | 12 |
+  | 2 | spirit (abilities and spirit items) | 15 |
+  | 3 | melee | 111 |
+  | 7 | other (Venator crossbow/flashbang) | — |
+
+| output | grain | contents |
+|---|---|---|
+| `item_taxonomy.json` | per cv → item | `slot_type, tier, cost, counter_buckets, is_reactive_counter, execution_tax, mechanics_summary, source` |
+| `hero_baseline_threats.json` | per cv → hero | agent `prior` (7 axes, 0–1) shrunk toward telemetry means: `threat = (1−w)·prior + w·observed`, `w = n/(n+5)` |
+| `enemy_threat_profiles.parquet` | match × player | raw per-minute rates + 0–1 vector (÷ population p90 once ≥ 60 player-matches, else fixed caps; see the threat axes below) |
+| `player_playstyle.parquet` | match × player × phase (`all`, `0-10`, `10-20`, `20+`) | `spend15_{weapon,vitality,spirit}[_ratio]` (owned shop value at 15:00, all Stage 1 players), `first_maxed_ability/_t`; telemetry: `isolation_rate` (nearest alive teammate > 40 m), `engage_range_m`, `flank_angle_deg` (0 = hit the victim's face, 180 = back), `entry_delay_s` (own first damage − fight start; a fight is damage with < 6 s gaps and ≥ 3 heroes), `hero_dmg`, `deaths` |
+| `encounters.parquet` | encounter opening, player A vs enemy B | see the encounter definition below |
+| `player_eqs.parquet` | match × player | see EQS below |
+| `buy_attributions.parquet` | buy | the agent JSON schema (`targets[{hero_id, hero_name, probability, threat_bucket, evidence}]`, `delayed_core_item_guess`, `playstyle_shift_note`) + `model, job, packet_tokens` |
+
+Threat axes in `enemy_threat_profiles.parquet`:
+
+* `gun_sustained`, `melee_pressure`: damage per minute of that type.
+* `spirit_burst`: episodes where one hit ≥ 175, or the same attacker→victim deals ≥ 225 in 3.5 s.
+* `spirit_tick_dot`: chains of hits ≤ 75 from the same ability, with gaps ≤ 1.5 s, lasting ≥ 3 s.
+* `hard_cc_lockdown`: victim seconds with disarm/silence/stun/sleep/immobilize/knockdown/hex bits, credited to
+  the attacker(s) who hit them in the preceding 2 s.
+* `mobility_airborne`: z more than 4 m above the ±2 s floor, plus 1 s displacements over 15 m/s. This is a proxy:
+  ziplines and ramps also count.
+* `sustain_heal`: positive HP% deltas while in combat (hero damage dealt or taken in the last 5 s).
+
+An encounter (`encounters.parquet`) opens when:
+
+* both heroes are alive with HP ≥ 60%, and
+* they are within 40 m, or B is minimap-visible and within 60 m;
+* it re-opens after a 3 s gap.
+
+Each encounter carries:
+
+* `numbers`: allies and enemies within 30 m of A → `1v1` / `2v1_adv` / `1v2_disadv` / `teamfight` (≥ 2v2).
+* `engaged`: A damaged B within 5 s.
+* `trade_eff_10s` = out / (out + in) for A's hero damage over 10 s.
+* `died_10s`, `kill_10s`.
+* `soul_diff`: net-worth difference.
+* `items_a` / `items_b`: owned items, used for Item-Spike Flips.
+
+EQS (`player_eqs.parquet`, 0–1, where 0.5 = typical for the hero):
+
+* Stage 2 rows use `Φ(z(0.35·trade + 0.25·survival + 0.25·(dmg/min + KP) + 0.15·(obj dmg/min + souls/min)))`,
+  with each part z-scored within the hero.
+* Other rows use Stage 1: `Φ(` PPS standardised within the hero `)`.
+* `game_state_10m/15m`: ahead / even / behind is ±10% vs the match median. Net worth comes from Stage 2; Stage 1
+  uses owned-item value as a proxy.
+* `good_engagement` = `eqs ≥ 0.5`.
+
+Attribution triggers: first purchase of a shop item at ≥ 60 s by a pool player with EQS ≥ 0.5, where the item is
+a reactive counter, is bought by < 15% of the hero's players, or is bought > 5 min before the hero's median time.
+Each packet (≈ 380–520 tokens) carries:
+
+* buyer, item facts, the hero norm, and the owned-value state;
+* each enemy's top threat axes (telemetry or baseline) and its top owned items;
+* from replays: damage taken by attacker and type in the last 180 s, deaths in the last 5 min, and hard-CC seconds;
+* core items not yet bought;
+* the next 3 buys.
+
+`query.py` scores every pool row of `--hero`:
+
+* `Sim = 0.5·cos(enemy threat vectors) + 0.3·anchor + 0.2·state`.
+  * The enemy threat vector uses telemetry when present; fed heroes are double-weighted.
+  * `anchor` = mean of lane overlap and fed-hero presence + share of the fed items it owned by 20:00. With no
+    anchors, lineup overlap is used.
+  * `state` scores 1 for an exact `game_state_10m` match and 0.5 for an adjacent one.
+* The top-K rows vote with `Sim·EQS`.
+
+It prints five sections:
+
+1. Receipts.
+2. Counter-item diff. Lift = weighted neighbourhood pick / hero base pick, shown when ≥ 1.5. The table also gives
+   the median minute, targets (from agent attributions when present, else taxonomy bucket × enemy threat), the
+   delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob substitutes (passive items
+   sharing a counter bucket that reach ≥ 85% of the gain).
+3. Unusual-play alerts.
+4. Playstyle shift.
+5. Engage/Avoid lights per enemy and phase. These use encounter `trade_eff` when there are ≥ 5 telemetry
+   encounters; the overall column is always the Stage 1 prior (mean EQS vs that enemy). Item-spike flips compare
+   before vs after the fed item.
