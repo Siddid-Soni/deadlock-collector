@@ -9,6 +9,7 @@ Claude Code harness subagents answer, then `ingest` validates the agents' JSON. 
     uv run analyze.py attribute --export --limit 60 --escalate-unusual   # (agents answer)
     uv run analyze.py attribute --ingest
     uv run analyze.py jobs                         # pending job files + the one-line agent prompt for each
+    uv run analyze.py status                       # collector progress/ETA, indexing + attribution backlog per hero
 """
 from __future__ import annotations
 
@@ -68,12 +69,95 @@ def cmd_attribute(a) -> None:
               f"(range {est['packet_tokens_range']}).\n  Full pass = {est['agent_batches']:,} harness agent batches of "
               f"{C.AGENT_BATCH}, ≈{est['input_tokens'] / 1e6:.1f}M input + {est['output_tokens'] / 1e6:.1f}M output tokens "
               f"of subagent work. No API calls are made; use --limit to run a slice.")
+    if a.hero_breakdown:
+        hb = A.hero_breakdown(c)
+        print(f"  unattributed {scope} packets per hero (open_unusual → Sonnet with --escalate-unusual, rest → Haiku):")
+        _print_table(hb)
+        print(f"  total unattributed {int(hb['unattributed'].sum()):,} = "
+              f"{int(hb['sonnet_batches'].sum() + hb['haiku_batches'].sum()):,} batches if every hero is run separately")
     if a.export:
         paths = A.export(c, a.limit, a.escalate_unusual, a.haiku_model, a.sonnet_model, a.batch)
         log(f"[attribution] exported {len(paths)} job files → {A.JOB_DIR}")
         _print_jobs(paths, None)
     if a.ingest:
         A.ingest(log=log)
+
+
+def _print_table(df) -> None:
+    cols = df.columns
+    rows = [[str(v) for v in r] for r in df.iter_rows()]
+    wd = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
+    print("  " + "  ".join(c.rjust(w) if i else c.ljust(w) for i, (c, w) in enumerate(zip(cols, wd))))
+    for r in rows:
+        print("  " + "  ".join(v.rjust(w) if i else v.ljust(w) for i, (v, w) in enumerate(zip(r, wd))))
+
+
+LOG = C.DATA / "stage2_run.log"
+UNIT = "dlcollect-stage2"
+
+
+def collector_progress(log_path=LOG) -> dict:
+    """Parse the most recent run in data/stage2_run.log: replays done (incl. those skipped as already processed),
+    failures, rate and ETA. Read-only; never touches the running unit."""
+    import re
+    import subprocess
+    out = {"unit": UNIT}
+    try:
+        out["unit_state"] = subprocess.run(["systemctl", "--user", "is-active", UNIT], capture_output=True,
+                                           text=True, timeout=5).stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        out["unit_state"] = "unknown"
+    if not log_path.exists():
+        return out
+    lines = log_path.read_text(errors="replace").splitlines()
+    start = max((i for i, l in enumerate(lines) if "replays queued" in l), default=None)
+    if start is None:
+        return out
+    m = re.search(r"\[stage2\] (\d+) replays queued \(skipping (\d+)", lines[start])
+    queued, skipped = int(m.group(1)), int(m.group(2))
+    run = lines[start + 1:]
+    ok = sum(" [stage2] ok " in l for l in run)
+    fail = sum(" [stage2] FAIL " in l for l in run)
+    prog = [re.search(r"\[(\d+)/(\d+), (\d+)s elapsed\]", l) for l in run]
+    prog = [p for p in prog if p]
+    out |= {"queued": queued, "skipped_already_done": skipped, "attempted": ok + fail, "parsed": ok, "failed": fail,
+            "replays_total": queued + skipped, "replays_done": skipped + ok, "last_line": run[-1][:90] if run else ""}
+    if prog:
+        att, tot, el = (int(x) for x in prog[-1].groups())
+        out["elapsed_min"] = round(el / 60, 1)
+        if att and att < tot and out["unit_state"] == "active":
+            eta = el / att * (tot - att)
+            out["eta_min"] = round(eta / 60)
+            out["eta_clock"] = time.strftime("%H:%M", time.localtime(time.time() + eta))
+    return out
+
+
+def cmd_status(a) -> None:
+    """Post-download summary: collector progress, what analysis has indexed, and the attribution backlog per hero."""
+    import polars as pl
+    cp = collector_progress()
+    print(f"collector  {cp['unit']}: {cp['unit_state']}", end="")
+    if "replays_total" in cp:
+        print(f" · {cp['replays_done']}/{cp['replays_total']} replays done ({cp['skipped_already_done']} from earlier "
+              f"runs + {cp['parsed']} parsed this run, {cp['failed']} failed) · {cp.get('elapsed_min', 0)} min elapsed"
+              + (f" · ETA ≈{cp['eta_min']} min (~{cp['eta_clock']})" if "eta_min" in cp else ""))
+    else:
+        print()
+    landed = io.stage2_match_ids()
+    tp = C.ANALYSIS / "enemy_threat_profiles.parquet"
+    indexed = set(pl.read_parquet(tp, columns=["match_id"])["match_id"].to_list()) if tp.exists() else set()
+    print(f"stage 2    {len(landed)} matches committed to data/stage2 (collector flushes every --flush-every replays) · "
+          f"{len(indexed & landed)} indexed by telemetry"
+          + (f" · {len(landed - indexed)} NEW → run `uv run analyze.py all`" if landed - indexed else " · up to date"))
+    pend = [p for p in A.JOB_DIR.glob("attr_*.json") if not (A.JOB_DIR / "results" / p.name).exists()]
+    print(f"attribution {len(A._done_keys())} buys ingested · {len(pend)} exported job files awaiting agents"
+          + (" (see `uv run analyze.py jobs`)" if pend else ""))
+    if (C.ANALYSIS / "player_eqs.parquet").exists() and not a.no_heroes:
+        hb = A.hero_breakdown(A.candidates(stage2_only=True))
+        print(f"  unattributed Stage-2 packets by hero (top {a.top}; full list: attribute --estimate-cost --hero-breakdown):")
+        _print_table(hb.head(a.top))
+    print("next: uv run analyze.py all → attribute --estimate-cost --stage2-only --hero-breakdown → "
+          "attribute --export --stage2-only --hero \"<pool>\" --escalate-unusual → agents → attribute --ingest")
 
 
 def _print_jobs(paths, model) -> None:
@@ -130,7 +214,13 @@ def main(argv=None) -> int:
     t.add_argument("--include-stage1", dest="stage2_only", action="store_false",
                    help="also attribute Stage-1-only buys (no incoming-damage/CC/trade evidence)")
     t.add_argument("--hero", help="comma-separated hero names/ids to restrict attribution to")
+    t.add_argument("--hero-breakdown", action="store_true",
+                   help="per-hero table of unattributed packets and the batches each hero needs")
     t.set_defaults(fn=cmd_attribute)
+    t = sub.add_parser("status", help="collector progress/ETA, indexed matches, attribution backlog per hero")
+    t.add_argument("--top", type=int, default=15, help="heroes to list")
+    t.add_argument("--no-heroes", action="store_true", help="skip the per-hero backlog table (faster)")
+    t.set_defaults(fn=cmd_status)
     sub.add_parser("jobs", help="list job files without results").set_defaults(fn=cmd_jobs)
     t = sub.add_parser("all", help="taxonomy ingest → telemetry → EQS → attribution ingest")
     t.add_argument("--cv", type=int)

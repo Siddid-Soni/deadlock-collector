@@ -1,8 +1,12 @@
 """Causal buy attribution via Claude Code harness agents (no Anthropic API calls are made from this code).
 
 Triggers: shop-item purchases (first acquisition, t ≥ 60 s) by pool players (tier1_strict, or tier2_fallback) with
-EQS ≥ 0.5 where the item is a reactive counter (taxonomy) or unusual for the hero (< 15% of that hero's players buy
-it, or bought > 5 min before the hero's median time for it). Wins and losses are treated identically.
+EQS ≥ 0.5 where the item is
+  * Tier 2+: a reactive counter (taxonomy) or unusual for the hero (< 15% of that hero's players buy it, or bought
+    > 5 min before the hero's median time for it);
+  * Tier 1: a reactive counter only (Extra Stamina, Rebuttal, Rusted Barrel …), so non-counter lane fillers never
+    reach the queue.
+Wins and losses are treated identically.
 
 ``export`` writes ~350–500-token Pre-Buy Evidence Packets in batches (jobs/attribution/attr_<model>_NNN.json);
 harness subagents write results/<batch>.json; ``ingest`` validates against the packet (enemy ids, vocab,
@@ -83,7 +87,13 @@ def candidates(include_tier2: bool = True, stage2_only: bool = True, heroes: lis
         is_reactive=pl.col("item_id").is_in(reactive),
         unusual_pick=pl.col("pick_rate") < C.UNUSUAL_PICK,
         unusual_timing=(pl.col("buyers") >= 10) & (pl.col("t_buy") < pl.col("med_t") - C.UNUSUAL_EARLY_S))
-    c = c.filter(pl.col("is_reactive") | pl.col("unusual_pick") | pl.col("unusual_timing"))
+    tier = {k: int(v.get("tier") or 0) for k, v in tax.items()}
+    c = c.with_columns(item_tier=pl.col("item_id").replace_strict(tier, default=0, return_dtype=pl.Int8))
+    # T2+ : reactive counter OR unusual for the hero.  T1 : reactive counters only (Extra Stamina, Rebuttal, Rusted
+    # Barrel …); ordinary T1 lane fillers are dropped even when "unusual", they carry almost no causal signal.
+    c = c.filter(pl.when(pl.col("item_tier") >= 2)
+                 .then(pl.col("is_reactive") | pl.col("unusual_pick") | pl.col("unusual_timing"))
+                 .otherwise(pl.col("is_reactive")))
     c = c.with_columns(
         is_unusual_for_hero=pl.col("unusual_pick") | pl.col("unusual_timing"),
         trigger_type=pl.concat_str([pl.when(pl.col("is_reactive")).then(pl.lit("reactive_counter")),
@@ -255,6 +265,25 @@ def estimate(c: pl.DataFrame, sample: int = 25) -> dict:
             "packet_tokens_range": [round(min(toks)), round(max(toks))] if toks else None,
             "agent_batches": batches, "input_tokens": round(n * per + batches * (instr + 400)),
             "output_tokens": n * out_tok}
+
+
+def hero_breakdown(c: pl.DataFrame) -> pl.DataFrame:
+    """Per hero: triggered buys, already ingested, still unattributed (split into Sonnet-escalated unusual vs
+    Haiku routine), and the harness batches a full `--export --escalate-unusual --hero <name>` pass would need."""
+    done = _done_keys()
+    names = io.hero_names()
+    c = c.with_columns(done=pl.struct(KEY).map_elements(lambda s: tuple(s.values()) in done, return_dtype=pl.Boolean))
+    todo = ~pl.col("done")
+    g = (c.group_by("hero_id").agg(
+        matches=pl.col("match_id").n_unique(), triggered=pl.len(), attributed=pl.col("done").sum(),
+        unattributed=todo.sum(), open_unusual=(todo & pl.col("is_unusual_for_hero")).sum(),
+        open_reactive=(todo & pl.col("is_reactive")).sum())
+        .with_columns(hero=pl.col("hero_id").replace_strict(names, default="?", return_dtype=pl.String),
+                      sonnet_batches=(pl.col("open_unusual") + C.AGENT_BATCH - 1) // C.AGENT_BATCH,
+                      haiku_batches=(pl.col("unattributed") - pl.col("open_unusual") + C.AGENT_BATCH - 1) // C.AGENT_BATCH)
+        .sort(["unattributed", "hero"], descending=[True, False]))
+    return g.select("hero", "matches", "triggered", "attributed", "unattributed", "open_unusual", "open_reactive",
+                    "sonnet_batches", "haiku_batches")
 
 
 def export(c: pl.DataFrame, limit: int | None, escalate_unusual: bool, haiku_model: str, sonnet_model: str,

@@ -85,7 +85,8 @@ exits non-zero if any are found.
 uv run analyze.py taxonomy --export        # grounded item/hero fact sheets → jobs/taxonomy/<cv>/ (harness agents answer)
 uv run analyze.py all                      # taxonomy ingest → telemetry → EQS → attribution ingest (incremental)
 uv run analyze.py all --force-telemetry    # drop the telemetry cache (also automatic when TELEMETRY_VERSION changes)
-uv run analyze.py attribute --estimate-cost [--hero Haze,Venator] [--include-stage1]
+uv run analyze.py status                   # collector progress/ETA, new matches to index, attribution backlog per hero
+uv run analyze.py attribute --estimate-cost [--hero-breakdown] [--hero Haze,Venator] [--include-stage1]
 uv run analyze.py attribute --export --limit 60 --escalate-unusual [--hero Haze]   # Pre-Buy Evidence Packets
 uv run analyze.py attribute --ingest       # validate + upsert buy_attributions.parquet
 uv run analyze.py jobs                     # job files still awaiting an agent, with the exact agent prompt
@@ -107,7 +108,31 @@ Invalid or missing taxonomy records fall back to a deterministic keyword heurist
 Attribution is upserted on `(match_id, account_id, item_id, buy_time_s)`, and re-exports skip ingested keys.
 `--haiku-model/--sonnet-model` are the model labels written into the job names. Attribution defaults to `--stage2-only`: only buys from matches with replay telemetry (incoming damage by attacker/type, CC seconds, 5-min trade-efficiency shift around the buy), because Stage-1-only packets lack that evidence (~1,800 batches for little signal); `--include-stage1` widens it. `--hero a,b` restricts to heroes in your pool. Packets are ordered telemetry → unusual-for-hero → EQS → buy time, so any `--limit N` slice is the highest-value plays.
 
-**Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary` are overridable and are vocab-checked.
+**Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary` are overridable and are vocab-checked. A key that matches no name/class_name/id in `patch_assets/<cv>/items.json` (or matches a non-shop item) prints `WARNING taxonomy override key …` to stderr and is skipped. Current overrides: Ethereal Shift, Knockdown; the lockdown escape counters Extra Stamina (T1), Kinetic Dash (T2), Stamina Mastery (T3; class `upgrade_superior_stamina`, there is no "Superior Stamina" shop name) and Warp Stone (T3), all `is_reactive_counter: true` with `hard_cc_lockdown`; and pinned T1 reactive counters Rebuttal and Rusted Barrel.
+
+### Post-download workflow (once `dlcollect-stage2` finishes all 105 replays)
+
+`uv run analyze.py status` is safe to run at any time. It reads `data/stage2_run.log` and `systemctl --user is-active
+dlcollect-stage2` (it never restarts the unit) and prints replays done/105, failures and ETA, how many committed matches
+are not yet indexed, and the unattributed Stage-2 packets per hero. When it reports `inactive` with 105/105 done:
+
+```bash
+uv run analyze.py status                                       # confirm 105/105, 0 NEW-unindexed after the next step
+uv run analyze.py all                                          # index all 105 replays: spatial WTE/encounters, granular
+                                                               #   damage, threat profiles, playstyle, EQS (incremental)
+uv run analyze.py attribute --estimate-cost --stage2-only --hero-breakdown
+                                                               # unattributed Stage-2 packets per hero + batches needed
+uv run analyze.py attribute --export --stage2-only --hero "<Hero1,Hero2,Hero3>" --escalate-unusual
+                                                               # your main pool first; prints one agent prompt per job
+#   → run one harness subagent per printed job (Sonnet for [sonnet] jobs, Haiku for [haiku] jobs), each writes
+#     results/<job>.json; `uv run analyze.py jobs` re-prints anything still pending
+uv run analyze.py attribute --ingest                           # validate + upsert; re-exports skip ingested keys
+uv run analyze.py all                                          # refresh EQS/targets with the new attributions
+```
+
+Then decide from the `--hero-breakdown` table whether to run the rest of the roster (drop `--hero`, add `--limit N`
+to go in priority slices). Records that fail validation (e.g. > 3 targets) stay unattributed and are re-exported on the next
+`--export`.
 
 Rules enforced in `dlanalyze/io.py`:
 
@@ -187,7 +212,11 @@ EQS (`player_eqs.parquet`, 0–1, where 0.5 = typical for the hero):
 * `good_engagement` = `eqs ≥ 0.5`.
 
 Attribution triggers: first purchase of a shop item at ≥ 60 s by a pool player with EQS ≥ 0.5, where the item is
-a reactive counter, is bought by < 15% of the hero's players, or is bought > 5 min before the hero's median time.
+
+* Tier 2+: a reactive counter, bought by < 15% of the hero's players, or bought > 5 min before the hero's median
+  time;
+* Tier 1: a reactive counter only (Extra Stamina, Rebuttal, Rusted Barrel, …). Ordinary T1 lane fillers are never
+  queued, even if they are unusual.
 Each packet (≈ 380–520 tokens) carries:
 
 * buyer, item facts, the hero norm, and the owned-value state;
@@ -210,10 +239,19 @@ It prints five sections:
 1. Receipts.
 2. Counter-item diff. Lift = weighted neighbourhood pick / hero base pick, shown when ≥ 1.5. The table also gives
    the median minute, targets (from agent attributions when present, else taxonomy bucket × enemy threat), the
-   delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob substitutes (passive items
-   sharing a counter bucket that reach ≥ 85% of the gain).
+   delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob drop-in substitutes. A
+   drop-in must share a non-scaling counter bucket and have `sub.tier ≤ orig.tier`, a median buy minute within
+   ±5 min of the original's, a strictly lower execution tax (passive/simple_active for timing_critical_active,
+   passive for simple_active), and ≥ 85% of the original's EQS gain on the same population (`nb` vs `nb`, or
+   `hero` vs `hero`). Higher-tier passives that pass the gain test go in the separate `late-game alt` column
+   (`Late-game alt (T4): Silencer (…m vs …m, …)`), because their gain is measured only in games that reached that
+   timing. `--json` also lists `substitutes_rejected` with the reason for each rejection.
 3. Unusual-play alerts.
 4. Playstyle shift.
-5. Engage/Avoid lights per enemy and phase. These use encounter `trade_eff` when there are ≥ 5 telemetry
-   encounters; the overall column is always the Stage 1 prior (mean EQS vs that enemy). Item-spike flips compare
-   before vs after the fed item.
+5. Engage/Avoid lights per enemy and phase. Every light and flip is tagged `[S2]` (replay telemetry: encounter
+   `trade_eff`, phase lights need ≥ 5 engaged encounters) or `[S1]` (metadata-only EQS estimate; the overall
+   column is always the Stage 1 prior, mean EQS vs that enemy). `--json` carries `source: "stage2_telemetry" |
+   "stage1_estimate"` on each phase light and flip. Item-spike flips compare before vs after the fed item and are
+   emitted only above the sample floors: `[S2]` needs ≥ 8 engaged encounters in BOTH the pre-item and post-item
+   buckets, and `[S1]` needs ≥ 15 matches in the enemy-owns-item-by-15:00 bucket and in its complement. Comparisons
+   below the floor are shown dimmed as `suppressed` (`flips_suppressed` in `--json`).

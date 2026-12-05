@@ -1,5 +1,5 @@
 {
- "_doc": "Manual taxonomy fixes, merged on top of data/analysis/item_taxonomy.json every time taxonomy is regenerated or loaded. Keys are item names, class_names or item ids. 'all' applies to every client_version; 'by_cv' entries (e.g. {\"6897\": {...}}) win over 'all'. Only counter_buckets, is_reactive_counter, execution_tax and mechanics_summary may be overridden; slot/tier/cost always come from items.json.",
+ "_doc": "Manual taxonomy fixes, merged on top of data/analysis/item_taxonomy.json every time taxonomy is regenerated or loaded. Keys are item names, class_names or item ids, checked against data/patch_assets/<cv>/items.json (a key that matches no item emits a WARNING). 'all' applies to every client_version; 'by_cv' entries (e.g. {\"6897\": {...}}) win over 'all'. Only counter_buckets, is_reactive_counter, execution_tax and mechanics_summary may be overridden; slot/tier/cost always come from items.json.",
  "all": {
   "Ethereal Shift": {
    "is_reactive_counter": true,
@@ -10,6 +10,37 @@
   "Knockdown": {
    "execution_tax": "simple_active",
    "_why": "pinned: 2 s delayed stun, no reaction timing needed (agent value kept)"
+  },
+  "Extra Stamina": {
+   "is_reactive_counter": true,
+   "counter_buckets": ["hard_cc_lockdown"],
+   "execution_tax": "passive",
+   "_why": "T1 upgrade_improved_stamina. +1 stamina = an extra dash to break Warden/Abrams/Seven/Dynamo lockdown range; Haze nb vs lockdown drafts buys it 4.3x base at 7.5 m. Agent tagged it core_scaling_non_counter"
+  },
+  "Kinetic Dash": {
+   "is_reactive_counter": true,
+   "counter_buckets": ["hard_cc_lockdown"],
+   "execution_tax": "passive",
+   "_why": "T2 upgrade_kinetic_sash. +1 stamina escape item (fire-rate proc is secondary); 4.2x lift at 7.5 m vs lockdown drafts. Agent tagged it core_scaling_non_counter"
+  },
+  "Stamina Mastery": {
+   "is_reactive_counter": true,
+   "counter_buckets": ["hard_cc_lockdown"],
+   "execution_tax": "passive",
+   "_why": "T3 upgrade_superior_stamina (shop name is Stamina Mastery, not Superior Stamina). +2 stamina and an extra air dash: same escape role as Extra Stamina, one tier later"
+  },
+  "Warp Stone": {
+   "is_reactive_counter": true,
+   "counter_buckets": ["hard_cc_lockdown", "gun_sustained"],
+   "_why": "T3 upgrade_warp_stone. 11 m blink out of lockdown/focus fire; agent's simple_active tax and gun_sustained (30% bullet resist) are kept"
+  },
+  "Rebuttal": {
+   "is_reactive_counter": true,
+   "_why": "pinned: T1 melee parry counter; the agent value is kept so the T1 attribution trigger cannot lose it on regenerate"
+  },
+  "Rusted Barrel": {
+   "is_reactive_counter": true,
+   "_why": "pinned: T1 fire-rate/bullet-resist debuff vs gun carries; the agent value is kept so the T1 attribution trigger cannot lose it on regenerate"
   }
  },
  "by_cv": {}

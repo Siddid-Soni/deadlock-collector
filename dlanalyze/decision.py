@@ -213,6 +213,17 @@ class Engine:
                                                                                               weights=wn)), src
             return None, "-"
 
+        def med_buy(item: int, src: str) -> float | None:
+            """Median first-buy minute of `item` in the same population the EQS gain used (nb: Sim·EQS-weighted)."""
+            if src == "nb":
+                x = fb_nb.filter(pl.col("item_id") == item).join(nb.select("match_id", "account_id", "w"),
+                                                                 on=["match_id", "account_id"])
+                v = _wmedian(x["t_buy"].to_numpy(), x["w"].to_numpy())
+            else:
+                x = fb_all.filter(pl.col("item_id") == item)["t_buy"]
+                v = float(x.median()) if x.len() else None
+            return v / 60 if v is not None else None
+
         qv_by_hero = {h: (self.threat.get(h) or {}).get("threat", {}) for h in q.enemies}
         attr_targets = {}
         if self.attr is not None and self.attr.height:
@@ -256,18 +267,51 @@ class Engine:
                    "base_pick": round(r["base_pick"] or 0, 3), "lift": round(r["lift"], 2),
                    "median_min": round(med / 60, 1) if med else None, "delayed_core": dc,
                    "delay_min": round(dmax, 1) if dc else None, "targets": targets,
-                   "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": []}
-            if q.noob_mode and tx["execution_tax"] != "passive" and g is not None and g > 0:
-                for k2, t2 in self.tax.items():
-                    if k2 == r["item_id"] or t2["execution_tax"] != "passive" or \
-                            not set(t2["counter_buckets"]) & set(tx["counter_buckets"]) - {"core_scaling_non_counter"}:
-                        continue
-                    g2, src2 = gain(k2, only=gsrc)       # same population as the original's gain
-                    if g2 is not None and g2 >= C.NOOB_GAIN_SHARE * g:
-                        row["substitutes"].append(f"{t2['name']} ({g2 / g * 100:.0f}% of gain, {src2})")
-                row["substitutes"] = row["substitutes"][:3]
+                   "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": [],
+                   "late_game_alts": [], "substitutes_rejected": []}
+            if q.noob_mode and g is not None and g > 0:
+                self._noob_substitutes(row, tx, g, gsrc, gain, med_buy)
             out.append(row)
         return out, delayed[:5]
+
+    def _noob_substitutes(self, row: dict, tx: dict, g: float, gsrc: str, gain, med_buy) -> None:
+        """Drop-in substitutes: same/lower tier, bought within ±5 min, strictly lower execution tax, ≥ 85% of the
+        original's EQS gain on the same population. Higher-tier passives that answer the same threat are listed
+        separately as late-game alternatives (their gain is measured on games that reached that timing)."""
+        rank = C.EXEC_TAX_RANK
+        if rank[tx["execution_tax"]] == 0:
+            return
+        buckets = set(tx["counter_buckets"]) - {"core_scaling_non_counter"}
+        om = med_buy(row["item_id"], gsrc)
+        row["median_buy_min_src"] = round(om, 1) if om is not None else None
+        subs, late = [], []
+        for k2, t2 in self.tax.items():
+            if k2 == row["item_id"] or not set(t2["counter_buckets"]) & buckets:
+                continue
+            if rank[t2["execution_tax"]] >= rank[tx["execution_tax"]]:
+                continue
+            is_late = t2["tier"] > tx["tier"]
+            if is_late and t2["execution_tax"] != "passive":
+                continue
+            g2, src2 = gain(k2, only=gsrc)               # same population as the original's gain
+            if g2 is None or g2 < C.NOOB_GAIN_SHARE * g:
+                continue
+            sm = med_buy(k2, gsrc)
+            info = {"item": t2["name"], "tier": t2["tier"], "execution_tax": t2["execution_tax"],
+                    "median_buy_min": round(sm, 1) if sm is not None else None, "gain_share": round(g2 / g, 2),
+                    "population": src2}
+            if is_late:
+                late.append((g2, info))
+            elif sm is None or om is None or abs(sm - om) > C.NOOB_MAX_BUY_GAP_MIN:
+                row["substitutes_rejected"].append(info | {"reason": f"buy timing {info['median_buy_min']}m vs "
+                                                                      f"{round(om, 1) if om else None}m (> ±{C.NOOB_MAX_BUY_GAP_MIN:g} min)"})
+            else:
+                subs.append((g2, info))
+        fmt = lambda i: f"{i['item']} (T{i['tier']}, {i['median_buy_min']}m, {i['gain_share'] * 100:.0f}% of gain, {i['population']})"
+        row["substitutes"] = [fmt(i) for _, i in sorted(subs, key=lambda x: -x[0])[:3]]
+        row["late_game_alts"] = [f"Late-game alt (T{i['tier']}): {i['item']} ({i['median_buy_min']}m vs "
+                                 f"{row['median_buy_min_src']}m, {i['gain_share'] * 100:.0f}% of gain, {i['population']})"
+                                 for _, i in sorted(late, key=lambda x: -x[0])[:C.NOOB_LATE_ALTS]]
 
     def unusual(self, nb: pl.DataFrame, q: Query) -> list[dict]:
         out = []
@@ -326,46 +370,68 @@ class Engine:
         return rows
 
     def traffic_light(self, q: Query, allrows: pl.DataFrame) -> list[dict]:
+        """Per enemy: phase lights from replay encounters ([S2], stage2_telemetry) and an overall light from the
+        hero pool's EQS ([S1], stage1_estimate). Item-spike flips are emitted only above the sample floors
+        (S2: ≥ FLIP_MIN_S2 engaged encounters in BOTH the pre- and post-item buckets; S1: ≥ FLIP_MIN_S1 matches in
+        the enemy-owns-item bucket and its complement); comparisons under the floor go to `flips_suppressed`."""
         out = []
 
         def color(v):
             return None if v is None else ("GREEN" if v >= 0.55 else "RED" if v <= 0.45 else "AMBER")
 
+        def flip(item, src, metric, pre, post, label):
+            c0, c1 = color(float(pre.mean())), color(float(post.mean()))
+            return {"item": self.iname(item), "source": src, "metric": metric, "from": c0, "to": c1,
+                    "is_flip": c0 != c1, "pre": round(float(pre.mean()), 2), "post": round(float(post.mean()), 2),
+                    "n_pre": pre.len(), "n_post": post.len(),
+                    "text": f"{self.iname(item)}{label}: {c0}→{c1} ({metric} {pre.mean():.2f}→{post.mean():.2f}, "
+                            f"n {pre.len()}/{post.len()})" + ("  FLIP" if c0 != c1 else ", no flip")}
+
+        def suppressed(item, src, label, n_pre, n_post, floor):
+            return {"item": self.iname(item), "source": src, "n_pre": n_pre, "n_post": n_post, "floor": floor,
+                    "text": f"{self.iname(item)}{label}: n {n_pre}/{n_post} < {floor} per bucket, suppressed"}
+
+        p = io.stage1_players().select("match_id", "account_id", "team", "hero_id")
         for h in q.enemies:
-            row = {"enemy": self.hname(h), "fed": h in q.fed, "phases": {}, "flips": []}
-            src = "telemetry"
+            row = {"enemy": self.hname(h), "fed": h in q.fed, "phases": {}, "flips": [], "flips_suppressed": []}
             if self.enc is not None and self.enc.height:
                 e = self.enc.filter((pl.col("hero_id") == q.hero) & (pl.col("enemy_hero_id") == h) & pl.col("engaged"))
-                for ph in [p[2] for p in C.PHASES]:
+                for ph in [p_[2] for p_ in C.PHASES]:
                     x = e.filter(pl.col("phase") == ph)["trade_eff_10s"].drop_nulls()
                     if x.len() >= 5:
-                        row["phases"][ph] = {"trade_eff": round(float(x.mean()), 2), "n": x.len(), "light": color(float(x.mean()))}
+                        row["phases"][ph] = {"trade_eff": round(float(x.mean()), 2), "n": x.len(),
+                                             "light": color(float(x.mean())), "source": C.SRC_S2}
                 for item in q.fed.get(h, []):
                     has = e.filter(pl.col("items_b").list.contains(item))["trade_eff_10s"].drop_nulls()
                     no = e.filter(~pl.col("items_b").list.contains(item))["trade_eff_10s"].drop_nulls()
-                    if has.len() >= 3 and no.len() >= 3 and color(float(has.mean())) != color(float(no.mean())):
-                        row["flips"].append(f"{self.iname(item)}: {color(float(no.mean()))}→{color(float(has.mean()))} "
-                                            f"(trade {no.mean():.2f}→{has.mean():.2f}, telemetry)")
+                    if not (has.len() or no.len()):
+                        continue
+                    if has.len() >= C.FLIP_MIN_S2 and no.len() >= C.FLIP_MIN_S2:
+                        f = flip(item, C.SRC_S2, "trade", no, has, "")
+                        if f["is_flip"]:
+                            row["flips"].append(f)
+                    else:
+                        row["flips_suppressed"].append(suppressed(item, C.SRC_S2, "", no.len(), has.len(), C.FLIP_MIN_S2))
             src = "telemetry + stage1 prior" if row["phases"] else "stage1 prior"
-            if True:
-                w = allrows.filter(pl.col("enemy_hero_ids").list.contains(h))
-                if w.height >= 5:
-                    v = float(w["eqs"].mean())
-                    row["phases"]["all"] = {"eqs_vs_enemy": round(v, 2), "n": w.height, "light": color(v)}
-                # item-spike flips from Stage 1: my EQS when that enemy owned the item by 15:00 vs not
-                p = io.stage1_players().select("match_id", "account_id", "team", "hero_id")
-                for item in q.fed.get(h, []):
-                    enemy = (w.select("match_id", "team").join(p.filter(pl.col("hero_id") == h), on="match_id",
-                                                               suffix="_e").filter(pl.col("team_e") != pl.col("team")))
-                    own = self.buys.filter((pl.col("item_id") == item) & (pl.col("t_buy") <= 900)).select(
-                        "match_id", "account_id").unique()
-                    ids = set(enemy.join(own, on=["match_id", "account_id"])["match_id"].to_list())
-                    has = w.filter(pl.col("match_id").is_in(list(ids)))["eqs"]
-                    no = w.filter(~pl.col("match_id").is_in(list(ids)))["eqs"]
-                    if has.len() >= 3 and no.len() >= 3:
-                        c0, c1 = color(float(no.mean())), color(float(has.mean()))
-                        row["flips"].append(f"{self.iname(item)} by 15m: {c0}→{c1} (EQS {no.mean():.2f}→{has.mean():.2f}, "
-                                            f"n {no.len()}/{has.len()})" + ("  FLIP" if c0 != c1 else ""))
+            w = allrows.filter(pl.col("enemy_hero_ids").list.contains(h))
+            if w.height >= 5:
+                v = float(w["eqs"].mean())
+                row["phases"]["all"] = {"eqs_vs_enemy": round(v, 2), "n": w.height, "light": color(v),
+                                        "source": C.SRC_S1}
+            # Stage-1 item-spike: my EQS when that enemy owned the item by 15:00 vs not
+            for item in q.fed.get(h, []):
+                enemy = (w.select("match_id", "team").join(p.filter(pl.col("hero_id") == h), on="match_id",
+                                                           suffix="_e").filter(pl.col("team_e") != pl.col("team")))
+                own = self.buys.filter((pl.col("item_id") == item) & (pl.col("t_buy") <= 900)).select(
+                    "match_id", "account_id").unique()
+                ids = set(enemy.join(own, on=["match_id", "account_id"])["match_id"].to_list())
+                has = w.filter(pl.col("match_id").is_in(list(ids)))["eqs"]
+                no = w.filter(~pl.col("match_id").is_in(list(ids)))["eqs"]
+                if has.len() >= C.FLIP_MIN_S1 and no.len() >= C.FLIP_MIN_S1:
+                    row["flips"].append(flip(item, C.SRC_S1, "EQS", no, has, " by 15m"))
+                elif has.len() or no.len():
+                    row["flips_suppressed"].append(suppressed(item, C.SRC_S1, " by 15m", no.len(), has.len(),
+                                                              C.FLIP_MIN_S1))
             row["source"] = src
             out.append(row)
         return out

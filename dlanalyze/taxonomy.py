@@ -308,6 +308,7 @@ def run(cv: int, empirical: dict[int, dict] | None = None) -> dict:
 OVERRIDES_PATH = Path(__file__).with_name("taxonomy_overrides.json")
 OVERRIDABLE = {"counter_buckets", "is_reactive_counter", "execution_tax", "mechanics_summary"}
 _logged: set[int] = set()
+_warned: set[tuple] = set()
 
 
 def apply_overrides(items: dict, cv: int, log=None) -> list[str]:
@@ -322,11 +323,23 @@ def apply_overrides(items: dict, cv: int, log=None) -> list[str]:
         for key in (k, rec.get("name"), rec.get("class_name")):
             if key:
                 index[str(key).lower()] = k
-    applied = []
+    raw = {}                                                   # every items.json entry, shop or not
+    try:
+        for iid, rec in io.items_json(cv).items():
+            for key in (iid, rec.get("name"), rec.get("class_name")):
+                if key:
+                    raw[str(key).lower()] = rec
+    except FileNotFoundError:
+        pass
+    applied, warn = [], []
     for key, patch in rules.items():
         k = index.get(str(key).lower())
         if k is None:
-            applied.append(f"{key}: NOT FOUND in cv {cv} (override skipped)")
+            hit = raw.get(str(key).lower())
+            why = (f"matches items.json {hit.get('name')!r} ({hit.get('class_name')}, type {hit.get('type')}) but it "
+                   f"is not a shop upgrade in the taxonomy" if hit else
+                   f"matches no item name/class_name/id in patch_assets/{cv}/items.json")
+            warn.append(f"WARNING taxonomy override key {key!r} {why} (override skipped)")
             continue
         changes = []
         for f, v in patch.items():
@@ -343,11 +356,15 @@ def apply_overrides(items: dict, cv: int, log=None) -> list[str]:
             items[k][f] = v
         items[k]["override"] = True
         applied.append(f"{items[k]['name']}: " + ("; ".join(changes) if changes else "pinned (already matches)"))
+    for w in warn:                                             # always surfaced, never silently skipped
+        if (cv, w) not in _warned:
+            _warned.add((cv, w))
+            print(f"[taxonomy] cv {cv} · {w}", file=sys.stderr)
     if log and cv not in _logged:
         _logged.add(cv)
         for a in applied:
             log(f"[taxonomy] override cv {cv} · {a}")
-    return applied
+    return applied + warn
 
 
 def load(name: str, cv: int | None = None) -> dict:

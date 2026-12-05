@@ -16,6 +16,7 @@ from dlanalyze import io
 from dlanalyze.decision import Engine, Query
 
 LIGHT = {"GREEN": "[green]● ENGAGE[/]", "AMBER": "[yellow]● CAREFUL[/]", "RED": "[red]● AVOID[/]", None: "[dim]? n/a[/]"}
+TAG = {C.SRC_S2: "[cyan]\\[S2][/]", C.SRC_S1: "[magenta]\\[S1][/]"}
 
 
 def parse(argv=None):
@@ -78,19 +79,22 @@ def render(res: dict) -> None:
 
     t = Table(title=f"2 · Counter-item diff (Lift ≥ {C.LIFT_MIN})", header_style="bold")
     for c in ("item", "slot/T", "counters", "nb pick", "base", "Lift", "med min", "targets", "delayed core",
-              "EQS gain", "noob substitutes"):
+              "EQS gain", "noob drop-in (≤T, ±5m)", "late-game alt"):
         t.add_column(c, overflow="fold")
     for r in res["counter_items"][:12]:
-        t.add_row(f"{r['item']}{'' if r['execution_tax'] == 'passive' else ' ⚡' if r['execution_tax'] == 'simple_active' else ' ⏱'}",
+        t.add_row(f"{r['item']}{'' if r['execution_tax'] == 'passive' else ' ⚡' if r['execution_tax'] == 'simple_active' else ' ⏱'}"
+                  f"{' ʀ' if r['reactive'] else ''}",
                   f"{r['slot']}/{r['tier']}", ", ".join(b.replace('_', ' ') for b in r["counters"]),
                   f"{r['nb_pick']:.0%}", f"{r['base_pick']:.0%}", f"{r['lift']:.1f}×",
                   str(r["median_min"] or "-"), ", ".join(r["targets"]) or "-",
                   f"{r['delayed_core']} (+{r['delay_min']}m)" if r["delayed_core"] else "-",
                   f"{r['eqs_gain']:+.2f} ({r['eqs_gain_src']})" if r["eqs_gain"] is not None else "-",
-                  "; ".join(r["substitutes"]) or "-")
+                  "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-")
     con.print(t)
-    con.print("[dim]⚡ simple active · ⏱ timing-critical active · targets from harness-agent attributions when "
-              "available, else taxonomy bucket × enemy threat[/]")
+    con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets from harness-agent "
+              "attributions when available, else taxonomy bucket × enemy threat · drop-in = same/lower tier, bought "
+              f"within ±{C.NOOB_MAX_BUY_GAP_MIN:g} min, lower execution tax, ≥{C.NOOB_GAIN_SHARE:.0%} of the EQS gain "
+              "on the same population; late-game alts are higher-tier passives for the same threat (timing tradeoff)[/]")
     if res["delayed_core"]:
         con.print("Core items pushed back in this matchup: " + "; ".join(
             f"{d['item']} {d['base_med_min']}→{d['nb_med_min']} min" for d in res["delayed_core"]))
@@ -116,11 +120,16 @@ def render(res: dict) -> None:
         t.add_column(c, overflow="fold")
     for r in res["engage_avoid"]:
         ph = r["phases"]
-        cell = lambda k: (f"{LIGHT[ph[k]['light']]} {ph[k].get('trade_eff', ph[k].get('eqs_vs_enemy'))} (n{ph[k]['n']})"
-                          if k in ph else "-")
+        cell = lambda k: (f"{TAG[ph[k]['source']]} {LIGHT[ph[k]['light']]} "
+                          f"{ph[k].get('trade_eff', ph[k].get('eqs_vs_enemy'))} (n{ph[k]['n']})" if k in ph else "-")
+        flips = [f"{TAG[f['source']]} {f['text']}" for f in r["flips"]] + \
+                [f"[dim]{TAG[f['source']]} {f['text']}[/]" for f in r.get("flips_suppressed", [])]
         t.add_row(r["enemy"] + (" [red](fed)[/]" if r["fed"] else ""), cell("0-10"), cell("10-20"), cell("20+"),
-                  cell("all"), "; ".join(r["flips"]) or "-", r["source"])
+                  cell("all"), "; ".join(flips) or "-", r["source"])
     con.print(t)
+    con.print(f"[dim]\\[S2] = replay telemetry (trade efficiency of engaged encounters, Stage 2) · \\[S1] = metadata-only "
+              f"EQS estimate (Stage 1) · flips need ≥{C.FLIP_MIN_S2} encounters per bucket \\[S2] or "
+              f"≥{C.FLIP_MIN_S1} matches per bucket \\[S1][/]")
 
 
 if __name__ == "__main__":

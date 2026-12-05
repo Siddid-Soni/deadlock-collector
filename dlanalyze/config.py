@@ -87,7 +87,14 @@ AGENT_BATCH = 20
 
 # query
 LIFT_MIN = 1.5
-NOOB_GAIN_SHARE = 0.85
+NOOB_GAIN_SHARE = 0.85       # a drop-in noob substitute must keep ≥ 85% of the original's EQS gain (same population)
+NOOB_MAX_BUY_GAP_MIN = 5.0   # … and be bought within ±5 min of the original (no late-game survivorship bias)
+NOOB_LATE_ALTS = 2           # higher-tier passive alternatives shown separately as "Late-game alt (T<n>)"
+EXEC_TAX_RANK = {"passive": 0, "simple_active": 1, "timing_critical_active": 2}
+# item-spike flip sample floors
+FLIP_MIN_S2 = 8              # Stage-2 telemetry: engaged encounters in BOTH the pre-item and post-item buckets
+FLIP_MIN_S1 = 15             # Stage-1 metadata: matches in the flipped (enemy-owns-item) bucket and its complement
+SRC_S2, SRC_S1 = "stage2_telemetry", "stage1_estimate"
 
 
 def ensure_dirs() -> None:
