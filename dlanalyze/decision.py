@@ -225,14 +225,18 @@ class Engine:
             return v / 60 if v is not None else None
 
         qv_by_hero = {h: (self.threat.get(h) or {}).get("threat", {}) for h in q.enemies}
-        attr_targets = {}
+        # attributed targets: harness-agent buy attributions of this hero, neighbourhood first, else the hero pool
+        attr = {}                                    # scope → item → {"n": buys, "p": {enemy hero: Σ probability}}
         if self.attr is not None and self.attr.height:
-            a = self.attr.join(nb.select("match_id", "account_id"), on=["match_id", "account_id"])
-            for item, targets in a.select("item_id", "targets").iter_rows():
-                for t in targets or []:
-                    if t["hero_id"] in q.enemies:
-                        attr_targets.setdefault(item, {}).setdefault(t["hero_id"], 0.0)
-                        attr_targets[item][t["hero_id"]] += t["probability"]
+            for scope, rows in (("nb", nb), ("pool", allrows)):
+                a = self.attr.join(rows.select("match_id", "account_id"), on=["match_id", "account_id"])
+                d = attr.setdefault(scope, {})
+                for item, targets in a.select("item_id", "targets").iter_rows():
+                    e = d.setdefault(item, {"n": 0, "p": {}})
+                    e["n"] += 1
+                    for t in targets or []:
+                        if t["hero_id"] in q.enemies:
+                            e["p"][t["hero_id"]] = e["p"].get(t["hero_id"], 0.0) + t["probability"]
         out = []
         reactive = [k for k, v in self.tax.items() if v["is_reactive_counter"]]
         sel = nbt.filter((pl.col("lift") >= C.LIFT_MIN) & (pl.col("pick") >= 0.15) & (pl.col("n") >= 2)
@@ -241,17 +245,23 @@ class Engine:
         for r in sel.iter_rows(named=True):
             tx = self.tax[r["item_id"]]
             med = _wmedian(r["t"], r["w"])
-            if r["item_id"] in attr_targets:
-                tg = sorted(attr_targets[r["item_id"]].items(), key=lambda kv: -kv[1])[:3]
-                targets = [f"{self.hname(h)} (agent {p:.1f})" for h, p in tg]
+            scored = []                                  # [prior]: taxonomy bucket × enemy threat (+0.2 if fed)
+            for h, v in qv_by_hero.items():
+                s_ = max([v.get(b, 0) for b in tx["counter_buckets"] if b in C.THREAT_AXES] or [0])
+                scored.append((s_ + (0.2 if h in q.fed else 0.0), h))
+            prior_targets = [f"{self.hname(h)} ({s_:.2f})" for s_, h in sorted(scored, reverse=True)[:2] if s_ >= 0.5]
+            hit = next(((sc, attr[sc][r["item_id"]]) for sc in ("nb", "pool") if r["item_id"] in attr.get(sc, {})), None)
+            if hit:
+                scope, e = hit
+                tsrc, tn = "attributed", e["n"]
+                tg = sorted(e["p"].items(), key=lambda kv: -kv[1])[:3]  # mean probability over the n attributed buys
+                targets = [f"{self.hname(h)} ({p / tn:.2f})" for h, p in tg]
+                tlabel = f"[attr n={tn}{'' if scope == 'nb' else ' pool'}]"
+                if not targets:
+                    targets = ["none of these enemies"]
             else:
-                scored = []
-                for h, v in qv_by_hero.items():
-                    s = max([v.get(b, 0) for b in tx["counter_buckets"] if b in C.THREAT_AXES] or [0])
-                    if h in q.fed:
-                        s += 0.2
-                    scored.append((s, h))
-                targets = [f"{self.hname(h)} ({s:.2f})" for s, h in sorted(scored, reverse=True)[:2] if s >= 0.5]
+                scope, tsrc, tn, tlabel = None, "prior", 0, "[prior]" if prior_targets else "-"
+                targets = prior_targets
             # delayed core: the core item whose median is pushed back most among this item's buyers
             buyers = fb_nb.filter(pl.col("item_id") == r["item_id"]).select("match_id", "account_id")
             dc, dmax = None, 0.0
@@ -266,7 +276,9 @@ class Engine:
                    "execution_tax": tx["execution_tax"], "nb_pick": round(r["pick"], 2),
                    "base_pick": round(r["base_pick"] or 0, 3), "lift": round(r["lift"], 2),
                    "median_min": round(med / 60, 1) if med else None, "delayed_core": dc,
-                   "delay_min": round(dmax, 1) if dc else None, "targets": targets,
+                   "delay_min": round(dmax, 1) if dc else None, "targets": targets, "target_source": tsrc,
+                   "attributed_n": tn, "attributed_scope": scope, "target_label": tlabel,
+                   "prior_targets": prior_targets,
                    "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": [],
                    "late_game_alts": [], "substitutes_rejected": []}
             if q.noob_mode and g is not None and g > 0:
@@ -369,55 +381,108 @@ class Engine:
                          "delta": "shift" if mn != mb else "same", "n_nb": fm_nb.len()})
         return rows
 
-    def traffic_light(self, q: Query, allrows: pl.DataFrame) -> list[dict]:
-        """Per enemy: phase lights from replay encounters ([S2], stage2_telemetry) and an overall light from the
-        hero pool's EQS ([S1], stage1_estimate). Item-spike flips are emitted only above the sample floors
-        (S2: ≥ FLIP_MIN_S2 engaged encounters in BOTH the pre- and post-item buckets; S1: ≥ FLIP_MIN_S1 matches in
-        the enemy-owns-item bucket and its complement); comparisons under the floor go to `flips_suppressed`."""
-        out = []
+    # ── engage / avoid ───────────────────────────────────────────────────────────────────────────────────────
+    def s2_encounters(self, q: Query) -> pl.DataFrame | None:
+        """Engaged encounters of the queried hero's high-EQS players (eqs ≥ GOOD_EQS), with numbers bucket and WTE.
+        WTE (won the exchange) = survived the 10 s window AND (got the kill OR trade efficiency > 0.5)."""
+        if self.enc is None or not self.enc.height:
+            return None
+        bucket = pl.lit(None, pl.String)
+        for name, vals in reversed(list(C.S2_BUCKETS.items())):
+            bucket = pl.when(pl.col("numbers").is_in(list(vals))).then(pl.lit(name)).otherwise(bucket)
+        return (self.enc.filter((pl.col("hero_id") == q.hero) & pl.col("engaged") & pl.col("trade_eff_10s").is_not_null())
+                .join(self.eqs.select("match_id", "account_id", "eqs"), on=["match_id", "account_id"])
+                .filter(pl.col("eqs") >= C.GOOD_EQS)
+                .with_columns(bucket=bucket,
+                              won=~pl.col("died_10s") & (pl.col("kill_10s") | (pl.col("trade_eff_10s") > 0.5)))
+                .filter(pl.col("bucket").is_not_null()))
 
-        def color(v):
+    @staticmethod
+    def _base(x: pl.DataFrame) -> dict:
+        te = x["trade_eff_10s"]
+        return {"trade_eff": round(float(te.mean()), 3), "sd": round(float(te.std() or 0.0), 3),
+                "wte": round(float(x["won"].mean()), 3), "n": x.height,
+                "players": x.select("match_id", "account_id").unique().height}
+
+    @staticmethod
+    def _s2_light(mean: float, n: int, base: dict) -> tuple[str, float, float]:
+        """ENGAGE / AVOID only when the gap to the hero's own high-EQS baseline is both material (|d| ≥ S2_D, in
+        baseline SDs) and beyond ~1 standard error (|z| ≥ S2_Z); anything else is CAREFUL."""
+        sd = base["sd"] or 1.0
+        d = (mean - base["trade_eff"]) / sd
+        z = d * math.sqrt(n)
+        light = ("GREEN" if d >= C.S2_D and z >= C.S2_Z else "RED" if d <= -C.S2_D and z <= -C.S2_Z else "AMBER")
+        return light, d, z
+
+    def traffic_light(self, q: Query, allrows: pl.DataFrame) -> tuple[list[dict], dict]:
+        """Per enemy: [S2] lights for 1v1 and Group (2v1_adv + teamfight) encounters, calibrated against the hero's
+        own high-EQS baseline in the same bucket, plus the [S1] overall EQS light (fallback when [S2] is thin).
+        Item-spike flips need the sample floors (S2 ≥ FLIP_MIN_S2 encounters, S1 ≥ FLIP_MIN_S1 matches, in BOTH
+        buckets), |Δ| ≥ FLIP_MIN_DELTA and a colour change; everything else is listed in `flips_suppressed`."""
+        def s1_color(v):
             return None if v is None else ("GREEN" if v >= 0.55 else "RED" if v <= 0.45 else "AMBER")
 
-        def flip(item, src, metric, pre, post, label):
-            c0, c1 = color(float(pre.mean())), color(float(post.mean()))
-            return {"item": self.iname(item), "source": src, "metric": metric, "from": c0, "to": c1,
-                    "is_flip": c0 != c1, "pre": round(float(pre.mean()), 2), "post": round(float(post.mean()), 2),
-                    "n_pre": pre.len(), "n_post": post.len(),
-                    "text": f"{self.iname(item)}{label}: {c0}→{c1} ({metric} {pre.mean():.2f}→{post.mean():.2f}, "
-                            f"n {pre.len()}/{post.len()})" + ("  FLIP" if c0 != c1 else ", no flip")}
+        e2 = self.s2_encounters(q)
+        base = {}
+        if e2 is not None and e2.height:
+            for bk in C.S2_BUCKETS:
+                x = e2.filter(pl.col("bucket") == bk)
+                if x.height >= C.S2_MIN_N:
+                    base[bk] = self._base(x)
+            base["s2_all"] = self._base(e2)
 
-        def suppressed(item, src, label, n_pre, n_post, floor):
-            return {"item": self.iname(item), "source": src, "n_pre": n_pre, "n_post": n_post, "floor": floor,
-                    "text": f"{self.iname(item)}{label}: n {n_pre}/{n_post} < {floor} per bucket, suppressed"}
+        def s2_cell(x: pl.DataFrame, bk: str) -> dict | None:
+            if bk not in base or x.height < C.S2_MIN_N:
+                return {"n": x.height, "light": None, "source": C.SRC_S2} if x.height else None
+            m = float(x["trade_eff_10s"].mean())
+            light, d, z = self._s2_light(m, x.height, base[bk])
+            return {"trade_eff": round(m, 2), "delta": round(m - base[bk]["trade_eff"], 2), "d": round(d, 2),
+                    "z": round(z, 2), "wte": round(float(x["won"].mean()), 2), "n": x.height, "light": light,
+                    "source": C.SRC_S2,
+                    "by_phase": {ph: {"trade_eff": round(float(y["trade_eff_10s"].mean()), 2), "n": y.height}
+                                 for ph in [p_[2] for p_ in C.PHASES]
+                                 if (y := x.filter(pl.col("phase") == ph)).height}}
+
+        def suppressed(item, src, label, n_pre, n_post, why):
+            return {"item": self.iname(item), "source": src, "n_pre": n_pre, "n_post": n_post, "reason": why,
+                    "text": f"{self.iname(item)}{label}: suppressed ({why})"}
+
+        def flip_or_suppress(item, src, label, metric, pre, post, floor, colour):
+            n0, n1 = len(pre), len(post)
+            if n0 < floor or n1 < floor:
+                return None, suppressed(item, src, label, n0, n1, f"n {n0}/{n1} < {floor} per bucket")
+            m0, m1 = float(np.mean(pre)), float(np.mean(post))
+            c0, c1 = colour(m0, n0), colour(m1, n1)
+            info = {"item": self.iname(item), "source": src, "metric": metric, "from": c0, "to": c1,
+                    "pre": round(m0, 2), "post": round(m1, 2), "delta": round(m1 - m0, 2), "n_pre": n0, "n_post": n1}
+            desc = f"{metric} {m0:.2f}→{m1:.2f}, Δ{m1 - m0:+.2f}, n {n0}/{n1}"
+            if abs(m1 - m0) < C.FLIP_MIN_DELTA:
+                return None, suppressed(item, src, label, n0, n1, f"{desc}; |Δ| < {C.FLIP_MIN_DELTA}")
+            if c0 == c1:
+                return None, suppressed(item, src, label, n0, n1, f"{desc}; stays {c0}")
+            return info | {"is_flip": True, "text": f"{self.iname(item)}{label}: {c0}→{c1} ({desc})"}, None
 
         p = io.stage1_players().select("match_id", "account_id", "team", "hero_id")
+        out = []
         for h in q.enemies:
-            row = {"enemy": self.hname(h), "fed": h in q.fed, "phases": {}, "flips": [], "flips_suppressed": []}
-            if self.enc is not None and self.enc.height:
-                e = self.enc.filter((pl.col("hero_id") == q.hero) & (pl.col("enemy_hero_id") == h) & pl.col("engaged"))
-                for ph in [p_[2] for p_ in C.PHASES]:
-                    x = e.filter(pl.col("phase") == ph)["trade_eff_10s"].drop_nulls()
-                    if x.len() >= 5:
-                        row["phases"][ph] = {"trade_eff": round(float(x.mean()), 2), "n": x.len(),
-                                             "light": color(float(x.mean())), "source": C.SRC_S2}
+            row = {"enemy": self.hname(h), "fed": h in q.fed, "1v1": None, "group": None, "overall": None,
+                   "flips": [], "flips_suppressed": []}
+            if e2 is not None:
+                eh = e2.filter(pl.col("enemy_hero_id") == h)
+                for bk in C.S2_BUCKETS:
+                    row[bk] = s2_cell(eh.filter(pl.col("bucket") == bk), bk)
                 for item in q.fed.get(h, []):
-                    has = e.filter(pl.col("items_b").list.contains(item))["trade_eff_10s"].drop_nulls()
-                    no = e.filter(~pl.col("items_b").list.contains(item))["trade_eff_10s"].drop_nulls()
-                    if not (has.len() or no.len()):
+                    has = eh.filter(pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
+                    no = eh.filter(~pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
+                    if not (len(has) or len(no)) or "s2_all" not in base:
                         continue
-                    if has.len() >= C.FLIP_MIN_S2 and no.len() >= C.FLIP_MIN_S2:
-                        f = flip(item, C.SRC_S2, "trade", no, has, "")
-                        if f["is_flip"]:
-                            row["flips"].append(f)
-                    else:
-                        row["flips_suppressed"].append(suppressed(item, C.SRC_S2, "", no.len(), has.len(), C.FLIP_MIN_S2))
-            src = "telemetry + stage1 prior" if row["phases"] else "stage1 prior"
+                    f, sup = flip_or_suppress(item, C.SRC_S2, "", "trade", no, has, C.FLIP_MIN_S2,
+                                              lambda m, n: self._s2_light(m, n, base["s2_all"])[0])
+                    (row["flips"].append(f) if f else row["flips_suppressed"].append(sup))
             w = allrows.filter(pl.col("enemy_hero_ids").list.contains(h))
             if w.height >= 5:
                 v = float(w["eqs"].mean())
-                row["phases"]["all"] = {"eqs_vs_enemy": round(v, 2), "n": w.height, "light": color(v),
-                                        "source": C.SRC_S1}
+                row["overall"] = {"eqs_vs_enemy": round(v, 2), "n": w.height, "light": s1_color(v), "source": C.SRC_S1}
             # Stage-1 item-spike: my EQS when that enemy owned the item by 15:00 vs not
             for item in q.fed.get(h, []):
                 enemy = (w.select("match_id", "team").join(p.filter(pl.col("hero_id") == h), on="match_id",
@@ -425,25 +490,26 @@ class Engine:
                 own = self.buys.filter((pl.col("item_id") == item) & (pl.col("t_buy") <= 900)).select(
                     "match_id", "account_id").unique()
                 ids = set(enemy.join(own, on=["match_id", "account_id"])["match_id"].to_list())
-                has = w.filter(pl.col("match_id").is_in(list(ids)))["eqs"]
-                no = w.filter(~pl.col("match_id").is_in(list(ids)))["eqs"]
-                if has.len() >= C.FLIP_MIN_S1 and no.len() >= C.FLIP_MIN_S1:
-                    row["flips"].append(flip(item, C.SRC_S1, "EQS", no, has, " by 15m"))
-                elif has.len() or no.len():
-                    row["flips_suppressed"].append(suppressed(item, C.SRC_S1, " by 15m", no.len(), has.len(),
-                                                              C.FLIP_MIN_S1))
-            row["source"] = src
+                has = w.filter(pl.col("match_id").is_in(list(ids)))["eqs"].to_numpy()
+                no = w.filter(~pl.col("match_id").is_in(list(ids)))["eqs"].to_numpy()
+                if len(has) or len(no):
+                    f, sup = flip_or_suppress(item, C.SRC_S1, " by 15m", "EQS", no, has, C.FLIP_MIN_S1,
+                                              lambda m, n: s1_color(m))
+                    (row["flips"].append(f) if f else row["flips_suppressed"].append(sup))
+            has_s2 = any(row[bk] and row[bk].get("light") for bk in C.S2_BUCKETS)
+            row["source"] = "S2 calibrated + S1 prior" if has_s2 else "S1 prior (S2 thin)"
             out.append(row)
-        return out
+        return out, base
 
     def run(self, q: Query) -> dict:
         nb, meta = self.neighbourhood(q)
         allrows = meta.pop("_all")
         items, delayed = self.counter_items(nb, allrows, q)
+        ea, ea_base = self.traffic_light(q, allrows)
         return {"query": {"hero": self.hname(q.hero), "enemies": [self.hname(h) for h in q.enemies],
                           "lane": [self.hname(h) for h in q.lane],
                           "fed": {self.hname(h): [self.iname(i) for i in v] for h, v in q.fed.items()},
                           "state": q.state, "noob_mode": q.noob_mode, "k": q.k},
                 "meta": meta, "receipts": self.receipts(nb, q), "counter_items": items, "delayed_core": delayed,
                 "unusual": self.unusual(nb, q), "playstyle": self.playstyle(nb, q),
-                "engage_avoid": self.traffic_light(q, allrows)}
+                "engage_avoid": ea, "engage_baseline": ea_base}

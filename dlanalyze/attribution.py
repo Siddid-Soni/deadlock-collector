@@ -6,6 +6,9 @@ EQS ≥ 0.5 where the item is
     > 5 min before the hero's median time for it);
   * Tier 1: a reactive counter only (Extra Stamina, Rebuttal, Rusted Barrel …), so non-counter lane fillers never
     reach the queue.
+  * Escape items (config.ESCAPE_ITEMS: Extra Stamina, Kinetic Dash, Stamina Mastery, Warp Stone) count as reactive
+    only when the enemy team's hard_cc_lockdown threat is above the population median; otherwise they are queued
+    only when unusual for the hero.
 Wins and losses are treated identically.
 
 ``export`` writes ~350–500-token Pre-Buy Evidence Packets in batches (jobs/attribution/attr_<model>_NNN.json);
@@ -71,6 +74,27 @@ def hero_item_norms(fb: pl.DataFrame) -> pl.DataFrame:
             .join(players, on="hero_id").with_columns(pick_rate=pl.col("buyers") / pl.col("hero_players")))
 
 
+def enemy_cc_high() -> pl.DataFrame:
+    """(match_id, team) → enemy_cc_high: the OPPOSING team's mean hard_cc_lockdown threat is above the population
+    median. Telemetry profiles (replay matches) are compared with the telemetry median; matches without a replay
+    use the enemy heroes' baseline priors compared with the prior median."""
+    pr = {h: (v.get("threat") or {}).get("hard_cc_lockdown", 0.0) for h, v in T.hero_threats().items()}
+    p = io.stage1_players().select("match_id", "team", "hero_id")
+    prior = (p.with_columns(cc=pl.col("hero_id").replace_strict(pr, default=0.0, return_dtype=pl.Float64))
+             .group_by("match_id", "team").agg(cc_prior=pl.col("cc").mean()))
+    out = prior.with_columns(cc_tele=pl.lit(None, pl.Float64))
+    tp = C.ANALYSIS / "enemy_threat_profiles.parquet"
+    if tp.exists():
+        tele = pl.read_parquet(tp, columns=["match_id", "team", "hard_cc_lockdown"]).group_by("match_id", "team").agg(
+            cc_tele=pl.col("hard_cc_lockdown").mean())
+        out = prior.join(tele, on=["match_id", "team"], how="left")
+    med_t, med_p = out["cc_tele"].median(), out["cc_prior"].median()
+    high = (pl.when(pl.col("cc_tele").is_not_null()).then(pl.col("cc_tele") > (med_t if med_t is not None else 9e9))
+            .otherwise(pl.col("cc_prior") > med_p))
+    # flip the team: a buyer on team t faces the threat of team 1-t
+    return out.select("match_id", team=(1 - pl.col("team").cast(pl.Int16)).cast(out["team"].dtype), enemy_cc_high=high)
+
+
 def candidates(include_tier2: bool = True, stage2_only: bool = True, heroes: list[int] | None = None) -> pl.DataFrame:
     tax = T.taxonomy()
     eqs = pl.read_parquet(C.ANALYSIS / "player_eqs.parquet").select(
@@ -91,12 +115,21 @@ def candidates(include_tier2: bool = True, stage2_only: bool = True, heroes: lis
     c = c.with_columns(item_tier=pl.col("item_id").replace_strict(tier, default=0, return_dtype=pl.Int8))
     # T2+ : reactive counter OR unusual for the hero.  T1 : reactive counters only (Extra Stamina, Rebuttal, Rusted
     # Barrel …); ordinary T1 lane fillers are dropped even when "unusual", they carry almost no causal signal.
+    # escape items count as reactive only vs an above-median CC draft (otherwise they need to be unusual)
+    escape = [k for k, v in tax.items() if v["name"] in C.ESCAPE_ITEMS]
+    c = c.join(enemy_cc_high(), on=["match_id", "team"], how="left").with_columns(
+        enemy_cc_high=pl.col("enemy_cc_high").fill_null(False))
+    c = c.with_columns(is_reactive=pl.col("is_reactive") & (~pl.col("item_id").is_in(escape) | pl.col("enemy_cc_high")))
     c = c.filter(pl.when(pl.col("item_tier") >= 2)
+                 .then(pl.col("is_reactive") | pl.col("unusual_pick") | pl.col("unusual_timing"))
+                 .when(pl.col("item_id").is_in(escape))
                  .then(pl.col("is_reactive") | pl.col("unusual_pick") | pl.col("unusual_timing"))
                  .otherwise(pl.col("is_reactive")))
     c = c.with_columns(
         is_unusual_for_hero=pl.col("unusual_pick") | pl.col("unusual_timing"),
-        trigger_type=pl.concat_str([pl.when(pl.col("is_reactive")).then(pl.lit("reactive_counter")),
+        trigger_type=pl.concat_str([pl.when(pl.col("is_reactive")).then(
+                                        pl.when(pl.col("item_id").is_in(escape)).then(pl.lit("reactive_counter_vs_cc"))
+                                        .otherwise(pl.lit("reactive_counter"))),
                                     pl.when(pl.col("unusual_pick")).then(pl.lit("unusual_pick")),
                                     pl.when(pl.col("unusual_timing")).then(pl.lit("unusual_timing"))],
                                    separator="+", ignore_nulls=True),
@@ -315,6 +348,7 @@ def export(c: pl.DataFrame, limit: int | None, escalate_unusual: bool, haiku_mod
 
 
 def _validate(r: dict, pk: dict, names: dict[int, str]) -> tuple[dict | None, str | None]:
+    """→ (record, None) | (record, warning) | (None, rejection reason)."""
     try:
         rec = {k: pk[k] for k in ("match_id", "account_id", "item_id", "item_name", "buy_time_s",
                                   "is_unusual_for_hero", "trigger_type")}
@@ -322,8 +356,14 @@ def _validate(r: dict, pk: dict, names: dict[int, str]) -> tuple[dict | None, st
             if int(r.get(k, -1)) != int(pk[k]):
                 return None, f"{k} mismatch"
         tg = r.get("targets")
-        if not isinstance(tg, list) or len(tg) > 3:
+        if not isinstance(tg, list):
             return None, "targets"
+        warn = None
+        if len(tg) > C.MAX_TARGETS:                            # keep the top 3 by probability instead of rejecting
+            tg = sorted(tg, key=lambda x: -float(x.get("probability", 0) or 0))
+            warn = (f"{len(tg)} targets truncated to top {C.MAX_TARGETS} by probability (dropped "
+                    + ", ".join(f"{x.get('hero_name', x.get('hero_id'))} {x.get('probability')}" for x in tg[C.MAX_TARGETS:]) + ")")
+            tg = tg[:C.MAX_TARGETS]
         targets = []
         for x in tg:
             h = int(x.get("hero_id", -1))
@@ -342,14 +382,15 @@ def _validate(r: dict, pk: dict, names: dict[int, str]) -> tuple[dict | None, st
         dc = r.get("delayed_core_item_guess")
         rec |= {"targets": targets, "delayed_core_item_guess": dc if isinstance(dc, str) and dc.strip() else None,
                 "playstyle_shift_note": str(r.get("playstyle_shift_note") or "")[:240]}
-        return rec, None
+        return rec, warn
     except (TypeError, ValueError, AttributeError) as e:
         return None, f"type error {e}"
 
 
 def ingest(log=print) -> dict:
     names = io.hero_names()
-    rows, rejected, missing = [], {}, []
+    rows, rejected, missing, warned = [], {}, [], []
+    already = _done_keys()
     for job in sorted(JOB_DIR.glob("attr_*.json")):
         res = JOB_DIR / "results" / job.name
         if not res.exists():
@@ -372,10 +413,14 @@ def ingest(log=print) -> dict:
             if not pk:
                 rejected.setdefault(job.name, []).append(f"unknown key {k}")
                 continue
-            rec, err = _validate(r, pk, names)
-            if err:
-                rejected.setdefault(job.name, []).append(f"{k}: {err}")
+            rec, msg = _validate(r, pk, names)
+            if rec is None:
+                rejected.setdefault(job.name, []).append(f"{k}: {msg}")
                 continue
+            if msg:
+                warned.append(f"{job.name} {k}: {msg}")
+                if k not in already:                           # warn once, when the record is first ingested
+                    log(f"[attribution] WARNING {job.name} {k} {rec['item_name']}: {msg}")
             rec |= {"model": spec["model"], "job": job.name, "packet_tokens": round(len(pk["packet"]) / C.CHARS_PER_TOKEN)}
             rows.append(rec)
     schema = {"match_id": pl.UInt64, "account_id": pl.UInt32, "item_id": pl.UInt32, "item_name": pl.String,
@@ -393,6 +438,7 @@ def ingest(log=print) -> dict:
     io.write_parquet(new, OUT)
     rep = {"ingested_now": len(rows), "total": new.height, "awaiting_results": missing,
            "rejected": {k: (v if isinstance(v, str) else v[:5]) for k, v in rejected.items()},
-           "rejected_count": sum(1 if isinstance(v, str) else len(v) for v in rejected.values())}
+           "rejected_count": sum(1 if isinstance(v, str) else len(v) for v in rejected.values()),
+           "truncated_count": len(warned)}
     log(f"[attribution] {rep}")
     return rep

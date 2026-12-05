@@ -81,6 +81,10 @@ STATE_BAND = 0.10            # ±10% of the match median net worth = even
 # attribution
 UNUSUAL_PICK = 0.15
 UNUSUAL_EARLY_S = 300
+# escape items stay reactive in the taxonomy (query ranking) but are only attributed vs above-median CC drafts
+# (enemy team mean hard_cc_lockdown, telemetry when the match has a replay, else baseline priors) or when unusual
+ESCAPE_ITEMS = ("Extra Stamina", "Kinetic Dash", "Stamina Mastery", "Warp Stone")
+MAX_TARGETS = 3
 PACKET_TOKENS = (350, 500)
 CHARS_PER_TOKEN = 3.6
 AGENT_BATCH = 20
@@ -94,7 +98,14 @@ EXEC_TAX_RANK = {"passive": 0, "simple_active": 1, "timing_critical_active": 2}
 # item-spike flip sample floors
 FLIP_MIN_S2 = 8              # Stage-2 telemetry: engaged encounters in BOTH the pre-item and post-item buckets
 FLIP_MIN_S1 = 15             # Stage-1 metadata: matches in the flipped (enemy-owns-item) bucket and its complement
+FLIP_MIN_DELTA = 0.08       # |post − pre| (trade efficiency [S2] or EQS [S1]) needed to emit any flip
 SRC_S2, SRC_S1 = "stage2_telemetry", "stage1_estimate"
+# [S2] engage/avoid calibration: encounters of the hero's high-EQS players (eqs ≥ GOOD_EQS) vs one enemy, compared
+# with the same hero's high-EQS mean in the same numbers bucket. d = Δ/σ (effect size), z = Δ/(σ/√n) (evidence).
+S2_BUCKETS = {"1v1": ("1v1",), "group": ("2v1_adv", "teamfight")}   # 1v2_disadv is excluded from both
+S2_MIN_N = 5
+S2_D = 0.25                  # |d| needed to leave CAREFUL …
+S2_Z = 1.0                   # … and |z| (≈ 1 SE) so tiny samples stay CAREFUL
 
 
 def ensure_dirs() -> None:

@@ -217,6 +217,13 @@ Attribution triggers: first purchase of a shop item at ≥ 60 s by a pool player
   time;
 * Tier 1: a reactive counter only (Extra Stamina, Rebuttal, Rusted Barrel, …). Ordinary T1 lane fillers are never
   queued, even if they are unusual.
+* Escape items (`config.ESCAPE_ITEMS`: Extra Stamina, Kinetic Dash, Stamina Mastery, Warp Stone) stay
+  `is_reactive_counter` in the taxonomy, so `query.py` still ranks them as counters. They are only queued when the
+  enemy team's mean `hard_cc_lockdown` threat is above the population median (telemetry profiles for replay
+  matches, baseline hero priors otherwise; trigger `reactive_counter_vs_cc`) or when the buy is unusual for the hero.
+
+On `--ingest`, a record with more than 3 targets is no longer rejected. The targets are sorted by probability, the top 3
+are kept, and a `WARNING … truncated` line is logged once (`truncated_count` in the report).
 Each packet (≈ 380–520 tokens) carries:
 
 * buyer, item facts, the hero norm, and the owned-value state;
@@ -238,7 +245,11 @@ It prints five sections:
 
 1. Receipts.
 2. Counter-item diff. Lift = weighted neighbourhood pick / hero base pick, shown when ≥ 1.5. The table also gives
-   the median minute, targets (from agent attributions when present, else taxonomy bucket × enemy threat), the
+   the median minute and targets tagged with their provenance: `[attr n=X]` is the mean probability over X
+   harness-agent attributions of that item in the neighbourhood (`[attr n=X pool]` is the whole hero pool when the
+   neighbourhood has none), and `[prior]` is the taxonomy bucket × enemy threat prior used when no attributed buy
+   exists. When the attributions name none of the queried enemies, the `[prior]` readout is shown next to them.
+   `--json`: `target_source: "attributed" | "prior"`, `attributed_n`, `attributed_scope`, `prior_targets`. The table also gives the
    delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob drop-in substitutes. A
    drop-in must share a non-scaling counter bucket and have `sub.tier ≤ orig.tier`, a median buy minute within
    ±5 min of the original's, a strictly lower execution tax (passive/simple_active for timing_critical_active,
@@ -248,10 +259,16 @@ It prints five sections:
    timing. `--json` also lists `substitutes_rejected` with the reason for each rejection.
 3. Unusual-play alerts.
 4. Playstyle shift.
-5. Engage/Avoid lights per enemy and phase. Every light and flip is tagged `[S2]` (replay telemetry: encounter
-   `trade_eff`, phase lights need ≥ 5 engaged encounters) or `[S1]` (metadata-only EQS estimate; the overall
-   column is always the Stage 1 prior, mean EQS vs that enemy). `--json` carries `source: "stage2_telemetry" |
-   "stage1_estimate"` on each phase light and flip. Item-spike flips compare before vs after the fed item and are
-   emitted only above the sample floors: `[S2]` needs ≥ 8 engaged encounters in BOTH the pre-item and post-item
-   buckets, and `[S1]` needs ≥ 15 matches in the enemy-owns-item-by-15:00 bucket and in its complement. Comparisons
-   below the floor are shown dimmed as `suppressed` (`flips_suppressed` in `--json`).
+5. Engage/Avoid per enemy. Every light and flip is tagged `[S2]` (replay telemetry) or `[S1]` (metadata-only
+   EQS estimate), and `--json` carries `source: "stage2_telemetry" | "stage1_estimate"`.
+   * `[S2] 1v1` and `[S2] Group` (`2v1_adv` + `teamfight`; `1v2_disadv` is in neither) use the engaged encounters
+     of the queried hero's high-EQS players (EQS ≥ 0.5). Raw engaged trade efficiency sits well above 0.5 for
+     everyone (population 1v1 mean ≈ 0.66, because "engaged" means A hit B first). Each light is therefore relative
+     to the hero's own high-EQS baseline in the same bucket, printed in the section header. With `Δ` = matchup mean
+     − baseline mean, `d = Δ/σ` and `z = d·√n`, ENGAGE needs `d ≥ 0.25` and `z ≥ 1`, AVOID needs `d ≤ −0.25` and
+     `z ≤ −1`, and everything else is CAREFUL. Fewer than 5 encounters gives no light. Cells show trade, `Δ`, WTE
+     (survived 10 s and (kill or trade > 0.5)) and n. `--json`: `1v1` / `group` cells with `trade_eff, delta, d, z, wte, n, light, source, by_phase`, plus `engage_baseline`.
+   * `[S1] overall` = mean EQS vs that enemy with absolute 0.45/0.55 cutoffs. It is the fallback when `[S2]` is thin.
+   * Item-spike flips need the sample floors (`[S2]` ≥ 8 engaged encounters, `[S1]` ≥ 15 matches, in BOTH the pre-
+     and post-item buckets), an effect size `|Δ| ≥ 0.08`, and a colour change. Anything else is shown dimmed as
+     `suppressed (reason)` (`flips_suppressed` in `--json`).

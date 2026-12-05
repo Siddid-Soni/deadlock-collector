@@ -9,6 +9,7 @@ import json
 import sys
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from dlanalyze import config as C
@@ -16,6 +17,7 @@ from dlanalyze import io
 from dlanalyze.decision import Engine, Query
 
 LIGHT = {"GREEN": "[green]● ENGAGE[/]", "AMBER": "[yellow]● CAREFUL[/]", "RED": "[red]● AVOID[/]", None: "[dim]? n/a[/]"}
+TLABEL = {"attributed": "[green]", "prior": "[dim]"}
 TAG = {C.SRC_S2: "[cyan]\\[S2][/]", C.SRC_S1: "[magenta]\\[S1][/]"}
 
 
@@ -86,13 +88,19 @@ def render(res: dict) -> None:
                   f"{' ʀ' if r['reactive'] else ''}",
                   f"{r['slot']}/{r['tier']}", ", ".join(b.replace('_', ' ') for b in r["counters"]),
                   f"{r['nb_pick']:.0%}", f"{r['base_pick']:.0%}", f"{r['lift']:.1f}×",
-                  str(r["median_min"] or "-"), ", ".join(r["targets"]) or "-",
+                  str(r["median_min"] or "-"),
+                  (f"{TLABEL.get(r['target_source'], '')}{escape(r['target_label'])}[/] {', '.join(r['targets'])}"
+                   + (f" · [dim]\\[prior] {', '.join(r['prior_targets'])}[/]"
+                      if r["target_source"] == "attributed" and r["targets"] == ["none of these enemies"]
+                      and r.get("prior_targets") else "")) if r["targets"] else "-",
                   f"{r['delayed_core']} (+{r['delay_min']}m)" if r["delayed_core"] else "-",
                   f"{r['eqs_gain']:+.2f} ({r['eqs_gain_src']})" if r["eqs_gain"] is not None else "-",
                   "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-")
     con.print(t)
-    con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets from harness-agent "
-              "attributions when available, else taxonomy bucket × enemy threat · drop-in = same/lower tier, bought "
+    con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets: \\[attr n=X] = mean "
+              "probability over X harness-agent pre-buy attributions of this item in the neighbourhood (\\[attr n=X "
+              "pool] = whole hero pool when the neighbourhood has none) · \\[prior] = taxonomy bucket × enemy threat "
+              "prior (no attributed buys) · drop-in = same/lower tier, bought "
               f"within ±{C.NOOB_MAX_BUY_GAP_MIN:g} min, lower execution tax, ≥{C.NOOB_GAIN_SHARE:.0%} of the EQS gain "
               "on the same population; late-game alts are higher-tier passives for the same threat (timing tradeoff)[/]")
     if res["delayed_core"]:
@@ -115,21 +123,37 @@ def render(res: dict) -> None:
                   str(r["delta"] if r["delta"] is not None else "insufficient telemetry"), str(r["n_nb"]))
     con.print(t)
 
-    t = Table(title="5 · Engage / Avoid", header_style="bold")
-    for c in ("enemy", "0-10", "10-20", "20+", "overall", "item-spike flips", "source"):
-        t.add_column(c, overflow="fold")
+    base = res.get("engage_baseline") or {}
+    bl = lambda k, lbl: (f"{lbl} trade {base[k]['trade_eff']:.2f} ±{base[k]['sd']:.2f}, WTE {base[k]['wte']:.0%}, "
+                         f"n{base[k]['n']}" if k in base else f"{lbl} n/a")
+    t = Table(title=f"5 · Engage / Avoid  —  {q['hero']} high-EQS [S2] baseline: {bl('1v1', '1v1')} · "
+                    f"{bl('group', 'Group')}", header_style="bold")
+    for c in ("enemy", "[S2] 1v1  (trade Δ vs base, WTE)", "[S2] Group  (2v1_adv + teamfight)", "[S1] overall EQS",
+              "item-spike flips", "source"):
+        t.add_column(escape(c), overflow="fold")
+
+    def s2(c):
+        if not c:
+            return "-"
+        if c.get("light") is None:
+            return f"[dim]{TAG[C.SRC_S2]} n{c['n']} < {C.S2_MIN_N}[/]"
+        return (f"{TAG[C.SRC_S2]} {LIGHT[c['light']]} {c['trade_eff']:.2f} (Δ{c['delta']:+.2f}, WTE {c['wte']:.0%}, "
+                f"n{c['n']})")
+
     for r in res["engage_avoid"]:
-        ph = r["phases"]
-        cell = lambda k: (f"{TAG[ph[k]['source']]} {LIGHT[ph[k]['light']]} "
-                          f"{ph[k].get('trade_eff', ph[k].get('eqs_vs_enemy'))} (n{ph[k]['n']})" if k in ph else "-")
+        o = r["overall"]
         flips = [f"{TAG[f['source']]} {f['text']}" for f in r["flips"]] + \
-                [f"[dim]{TAG[f['source']]} {f['text']}[/]" for f in r.get("flips_suppressed", [])]
-        t.add_row(r["enemy"] + (" [red](fed)[/]" if r["fed"] else ""), cell("0-10"), cell("10-20"), cell("20+"),
-                  cell("all"), "; ".join(flips) or "-", r["source"])
+                [f"[dim]{TAG[f['source']]} {escape(f['text'])}[/]" for f in r.get("flips_suppressed", [])]
+        t.add_row(r["enemy"] + (" [red](fed)[/]" if r["fed"] else ""), s2(r["1v1"]), s2(r["group"]),
+                  f"{TAG[C.SRC_S1]} {LIGHT[o['light']]} {o['eqs_vs_enemy']} (n{o['n']})" if o else "-",
+                  "; ".join(flips) or "-", r["source"])
     con.print(t)
-    con.print(f"[dim]\\[S2] = replay telemetry (trade efficiency of engaged encounters, Stage 2) · \\[S1] = metadata-only "
-              f"EQS estimate (Stage 1) · flips need ≥{C.FLIP_MIN_S2} encounters per bucket \\[S2] or "
-              f"≥{C.FLIP_MIN_S1} matches per bucket \\[S1][/]")
+    con.print(f"[dim]\\[S2] = replay telemetry: engaged encounters of {q['hero']}'s high-EQS players (EQS ≥ "
+              f"{C.GOOD_EQS}), 1v1 vs Group (2v1_adv + teamfight; 1v2_disadv excluded). Lights are relative to that "
+              f"baseline in the same bucket: ENGAGE/AVOID need |Δ| ≥ {C.S2_D}σ AND ≥ {C.S2_Z:g} standard error, else "
+              f"CAREFUL; n < {C.S2_MIN_N} = no light. WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
+              f"metadata-only EQS estimate (absolute 0.45/0.55 cutoffs). Flips need ≥{C.FLIP_MIN_S2} encounters \\[S2] "
+              f"/ ≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change.[/]")
 
 
 if __name__ == "__main__":
