@@ -15,6 +15,7 @@ import html
 import json
 import math
 import re
+import sys
 from pathlib import Path
 
 from . import config as C
@@ -265,6 +266,7 @@ def build(cv: int, empirical: dict[int, dict] | None = None) -> tuple[dict, dict
             if a:
                 rep["items_rejected"][k] = err
         items[str(k)] = rec
+    rep["overrides"] = apply_overrides(items, cv)
     heroes = {}
     seen = set(io.stage1_players()["hero_id"].unique().to_list())
     for k, h in io.heroes_json(cv).items():
@@ -303,6 +305,51 @@ def run(cv: int, empirical: dict[int, dict] | None = None) -> dict:
     return rep
 
 
+OVERRIDES_PATH = Path(__file__).with_name("taxonomy_overrides.json")
+OVERRIDABLE = {"counter_buckets", "is_reactive_counter", "execution_tax", "mechanics_summary"}
+_logged: set[int] = set()
+
+
+def apply_overrides(items: dict, cv: int, log=None) -> list[str]:
+    """Merge taxonomy_overrides.json into `items` (keyed by str(item_id)) in place. Returns applied descriptions."""
+    if not OVERRIDES_PATH.exists():
+        return []
+    spec = json.loads(OVERRIDES_PATH.read_text())
+    rules = dict(spec.get("all", {}))
+    rules.update(spec.get("by_cv", {}).get(str(cv), {}))
+    index = {}
+    for k, rec in items.items():
+        for key in (k, rec.get("name"), rec.get("class_name")):
+            if key:
+                index[str(key).lower()] = k
+    applied = []
+    for key, patch in rules.items():
+        k = index.get(str(key).lower())
+        if k is None:
+            applied.append(f"{key}: NOT FOUND in cv {cv} (override skipped)")
+            continue
+        changes = []
+        for f, v in patch.items():
+            if f.startswith("_"):
+                continue
+            if f not in OVERRIDABLE:
+                raise ValueError(f"taxonomy override {key}.{f}: field not overridable")
+            if f == "counter_buckets" and (not v or any(b not in C.COUNTER_BUCKETS for b in v)):
+                raise ValueError(f"taxonomy override {key}: bad counter_buckets {v}")
+            if f == "execution_tax" and v not in C.EXECUTION_TAX:
+                raise ValueError(f"taxonomy override {key}: bad execution_tax {v}")
+            if items[k].get(f) != v:
+                changes.append(f"{f} {items[k].get(f)!r}→{v!r}")
+            items[k][f] = v
+        items[k]["override"] = True
+        applied.append(f"{items[k]['name']}: " + ("; ".join(changes) if changes else "pinned (already matches)"))
+    if log and cv not in _logged:
+        _logged.add(cv)
+        for a in applied:
+            log(f"[taxonomy] override cv {cv} · {a}")
+    return applied
+
+
 def load(name: str, cv: int | None = None) -> dict:
     path = C.ANALYSIS / name
     if not path.exists():
@@ -312,8 +359,14 @@ def load(name: str, cv: int | None = None) -> dict:
     return allv.get(key, {})
 
 
-def taxonomy(cv: int | None = None) -> dict[int, dict]:
-    return {int(k): v for k, v in load("item_taxonomy.json", cv).items()}
+def taxonomy(cv: int | None = None, log=None) -> dict[int, dict]:
+    """Item taxonomy with taxonomy_overrides.json merged on top (logged once per process to stderr)."""
+    items = load("item_taxonomy.json", cv)
+    if items:
+        path = C.ANALYSIS / "item_taxonomy.json"
+        use_cv = cv or json.loads(path.read_text()).get("_latest")
+        apply_overrides(items, int(use_cv), log or (lambda m: print(m, file=sys.stderr)))
+    return {int(k): v for k, v in items.items()}
 
 
 def hero_threats(cv: int | None = None) -> dict[int, dict]:

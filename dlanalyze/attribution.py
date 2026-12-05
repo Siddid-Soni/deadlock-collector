@@ -18,6 +18,7 @@ from pathlib import Path
 import polars as pl
 
 from . import config as C
+from . import damage as D
 from . import io
 from . import taxonomy as T
 
@@ -66,7 +67,7 @@ def hero_item_norms(fb: pl.DataFrame) -> pl.DataFrame:
             .join(players, on="hero_id").with_columns(pick_rate=pl.col("buyers") / pl.col("hero_players")))
 
 
-def candidates(include_tier2: bool = True) -> pl.DataFrame:
+def candidates(include_tier2: bool = True, stage2_only: bool = True, heroes: list[int] | None = None) -> pl.DataFrame:
     tax = T.taxonomy()
     eqs = pl.read_parquet(C.ANALYSIS / "player_eqs.parquet").select(
         "match_id", "account_id", "pool_tier", "eqs", "eqs_source", "player_badge", "game_state_10m")
@@ -90,6 +91,10 @@ def candidates(include_tier2: bool = True) -> pl.DataFrame:
                                     pl.when(pl.col("unusual_timing")).then(pl.lit("unusual_timing"))],
                                    separator="+", ignore_nulls=True),
         has_telemetry=pl.col("match_id").is_in(list(io.stage2_match_ids())))
+    if stage2_only:
+        c = c.filter(pl.col("has_telemetry"))
+    if heroes:
+        c = c.filter(pl.col("hero_id").is_in(heroes))
     return c.rename({"t_buy": "buy_time_s"})
 
 
@@ -106,7 +111,9 @@ class PacketBuilder:
         self.cost = {k: v["cost"] for k, v in self.tax.items()}
         tp = C.ANALYSIS / "enemy_threat_profiles.parquet"
         self.tele_threat = pl.read_parquet(tp) if tp.exists() else None
-        self.combat = io.stage2("combat_events")
+        self.combat = D.classify(io.stage2("combat_events"))[0]
+        p = C.ANALYSIS / "encounters.parquet"
+        self.enc = pl.read_parquet(p) if p.exists() else None
         self.state = io.stage2("state_1hz")
         self.eqs = pl.read_parquet(C.ANALYSIS / "player_eqs.parquet")
 
@@ -138,7 +145,7 @@ class PacketBuilder:
             f"EQS {row['eqs']:.2f} ({row['eqs_source']}) | lane vs {lane or '?'}",
             f"ITEM {it['name']} (id {item}; {it['slot_type']} T{it['tier']} {it['cost']} souls) at {_mmss(t)} "
             f"[{int(t)} s] | trigger {row['trigger_type']} | counters {it['counter_buckets']} | "
-            f"{it['execution_tax']} | {it['mechanics_summary'][:110]}",
+            f"{it['execution_tax']} | {it['mechanics_summary'][:80]}",
         ]
         pr, mt = row.get("pick_rate"), row.get("med_t")
         lines.append(f"HERO NORM: {(pr or 0) * 100:.0f}% of {self.names.get(hero)} players buy it"
@@ -159,7 +166,7 @@ class PacketBuilder:
             eh = r["hero_id"]
             enemy_ids.append(eh)
             ts, src = self._threat_str(mid, r["account_id"], eh)
-            own = sorted(self._owned(mid, r["account_id"], t), key=lambda i: -self.cost.get(i, 0))[:3]
+            own = sorted(self._owned(mid, r["account_id"], t), key=lambda i: -self.cost.get(i, 0))[:2 if row.get("has_telemetry") else 3]
             names = ", ".join(self.tax[i]["name"] for i in own if i in self.tax)
             lines.append(f" - {eh} | {self.names.get(eh, eh)} | {ts} ({src}) | {names or '-'}")
         # telemetry: damage taken + deaths before the buy
@@ -170,8 +177,8 @@ class PacketBuilder:
             if dmg.height:
                 hero_of = dict(zip(ms["account_id"].to_list(), ms["hero_id"].to_list()))
                 agg = (dmg.group_by("attacker_id", "dmg_type").agg(d=pl.col("dmg").sum()).sort("d", descending=True)
-                       .head(5))
-                parts = [f"{self.names.get(hero_of.get(a), a)} {C.DMG_TYPES.get(dt, dt)} {d}"
+                       .head(4))
+                parts = [f"{self.names.get(hero_of.get(a), a)} {C.DMG_TYPES.get(dt, 'unresolved') if dt != 7 else 'pure'} {d}"
                          for a, dt, d in agg.iter_rows()]
                 lines.append("DMG TAKEN last 180 s: " + "; ".join(parts))
             ks = self.combat.filter((pl.col("match_id") == mid) & (pl.col("victim_id") == acct) & pl.col("is_kill")
@@ -185,6 +192,13 @@ class PacketBuilder:
                                    & (pl.col("t_sec") < t) & (pl.col("t_sec") >= t - 180)
                                    & ((pl.col("active_mod_flags") & C.HARD_CC_MASK) != 0)).height
             lines.append(f"HARD CC on buyer last 180 s: {cc} s")
+            if self.enc is not None:
+                e = self.enc.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct) & pl.col("engaged"))
+                pre = e.filter((pl.col("t_sec") >= t - 300) & (pl.col("t_sec") < t))
+                post = e.filter((pl.col("t_sec") > t) & (pl.col("t_sec") <= t + 300))
+                f = lambda d: (f"{d['trade_eff_10s'].mean():.2f} (n{d.height}, died {int(d['died_10s'].sum())})"
+                               if d.height and d['trade_eff_10s'].drop_nulls().len() else f"- (n{d.height})")
+                lines.append(f"TRADE EFF engaged fights 5 min before → after buy: {f(pre)} → {f(post)}")
         # core items the hero usually has by now that this player has not bought yet
         hn = self.norms.filter((pl.col("hero_id") == hero) & (pl.col("pick_rate") >= 0.4) & (pl.col("med_t") <= t + 120))
         mine = set(self.fb.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct)
@@ -213,7 +227,8 @@ def _done_keys() -> set[tuple]:
 
 
 def _ordered(c: pl.DataFrame) -> pl.DataFrame:
-    return c.sort(["has_telemetry", "is_unusual_for_hero", "eqs"], descending=True)
+    """Highest value first: replay telemetry, then unusual-for-hero, then EQS (so any --limit slice is top-value)."""
+    return c.sort(["has_telemetry", "is_unusual_for_hero", "eqs", "buy_time_s"], descending=[True, True, True, False])
 
 
 def estimate(c: pl.DataFrame, sample: int = 25) -> dict:
@@ -225,7 +240,16 @@ def estimate(c: pl.DataFrame, sample: int = 25) -> dict:
     instr = len(INSTRUCTIONS + json.dumps(OUTPUT_SCHEMA)) / C.CHARS_PER_TOKEN
     batches = -(-n // C.AGENT_BATCH)
     out_tok = 170
-    return {"candidates": n, "tier1": int((c["pool_tier"] == "tier1_strict").sum()),
+    n_s2 = len(io.stage2_match_ids())
+    per_match = (c.filter(pl.col("has_telemetry")).height / n_s2) if n_s2 else None
+    proj = {}
+    if per_match is not None:
+        for m in (100, 105):
+            pk = round(per_match * m)
+            proj[m] = {"packets": pk, "agent_batches": -(-pk // C.AGENT_BATCH)}
+    return {"stage2_matches_landed": n_s2, "packets_per_stage2_match": round(per_match, 1) if per_match else None,
+            "projection": proj,
+            "candidates": n, "tier1": int((c["pool_tier"] == "tier1_strict").sum()),
             "unusual": int(c["is_unusual_for_hero"].sum()), "with_telemetry": int(c["has_telemetry"].sum()),
             "already_ingested": len(_done_keys()), "packet_tokens_mean": round(per),
             "packet_tokens_range": [round(min(toks)), round(max(toks))] if toks else None,

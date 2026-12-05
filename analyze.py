@@ -53,10 +53,16 @@ def cmd_score(a) -> None:
 
 
 def cmd_attribute(a) -> None:
-    c = A.candidates(include_tier2=not a.tier1_only)
+    heroes = [io.resolve_hero(h) for h in a.hero.split(",") if h.strip()] if a.hero else None
+    c = A.candidates(include_tier2=not a.tier1_only, stage2_only=a.stage2_only, heroes=heroes)
+    scope = ("Stage-2-only" if a.stage2_only else "Stage 1 + Stage 2") + (f", heroes {a.hero}" if heroes else "")
     if a.estimate_cost:
         est = A.estimate(c)
         log("[attribution] estimate " + json.dumps(est))
+        print(f"  scope: {scope}; {est['stage2_matches_landed']} Stage 2 matches landed, "
+              f"{est['packets_per_stage2_match']} packets per Stage 2 match")
+        for m, pr in est["projection"].items():
+            print(f"  projected at {m} Stage 2 replays: {pr['packets']:,} packets = {pr['agent_batches']:,} agent batches")
         print(f"  {est['candidates']:,} triggered buys ({est['tier1']:,} tier-1, {est['unusual']:,} unusual, "
               f"{est['with_telemetry']} with replay telemetry); packets ≈{est['packet_tokens_mean']} tokens "
               f"(range {est['packet_tokens_range']}).\n  Full pass = {est['agent_batches']:,} harness agent batches of "
@@ -106,7 +112,7 @@ def main(argv=None) -> int:
     t.add_argument("--export", action="store_true")
     t.set_defaults(fn=cmd_taxonomy)
     t = sub.add_parser("telemetry", help="threat profiles, playstyle, encounters (incremental)")
-    t.add_argument("--rebuild", action="store_true")
+    t.add_argument("--rebuild", "--force-telemetry", dest="rebuild", action="store_true")
     t.set_defaults(fn=cmd_telemetry)
     sub.add_parser("score", help="player_eqs.parquet").set_defaults(fn=cmd_score)
     t = sub.add_parser("attribute", help="buy attribution via harness agents")
@@ -119,11 +125,17 @@ def main(argv=None) -> int:
     t.add_argument("--sonnet-model", default="sonnet", help="harness model label for escalated packets")
     t.add_argument("--escalate-unusual", action="store_true", help="route unusual-for-hero buys to --sonnet-model")
     t.add_argument("--tier1-only", action="store_true")
+    t.add_argument("--stage2-only", dest="stage2_only", action="store_true", default=True,
+                   help="only buys from matches with replay telemetry (default)")
+    t.add_argument("--include-stage1", dest="stage2_only", action="store_false",
+                   help="also attribute Stage-1-only buys (no incoming-damage/CC/trade evidence)")
+    t.add_argument("--hero", help="comma-separated hero names/ids to restrict attribution to")
     t.set_defaults(fn=cmd_attribute)
     sub.add_parser("jobs", help="list job files without results").set_defaults(fn=cmd_jobs)
     t = sub.add_parser("all", help="taxonomy ingest → telemetry → EQS → attribution ingest")
     t.add_argument("--cv", type=int)
-    t.add_argument("--rebuild", action="store_true")
+    t.add_argument("--rebuild", "--force-telemetry", dest="rebuild", action="store_true",
+                   help="drop the telemetry cache and recompute every landed Stage 2 match")
     t.set_defaults(fn=cmd_all)
     a = p.parse_args(argv)
     C.ensure_dirs()

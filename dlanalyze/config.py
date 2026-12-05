@@ -22,7 +22,7 @@ def m(meters: float) -> float:
 
 
 DMG_GUN, DMG_SPIRIT, DMG_MELEE, DMG_OTHER = 1, 2, 3, 7
-DMG_TYPES = {DMG_GUN: "gun", DMG_SPIRIT: "spirit", DMG_MELEE: "melee", DMG_OTHER: "other"}
+DMG_TYPES = {DMG_GUN: "gun", DMG_SPIRIT: "spirit", DMG_MELEE: "melee", DMG_OTHER: "pure (remapped by source)"}
 
 # active_mod_flags bits (dlcollect.modflags.CATEGORIES order)
 MOD_BITS = {"unstoppable": 0, "invulnerable": 1, "disarm": 2, "silence": 3, "stun": 4, "sleep": 5,
@@ -60,6 +60,12 @@ AIRBORNE_U = m(4.0)          # z above the local (±2 s) floor
 SPEED_BURST_U = m(15.0)      # ≫ sprint (8.3 m/s) in one second: dashes, launches, zip boosts
 TELEPORT_U = m(60.0)         # ignore respawn / teleports
 COMBAT_MEMORY_S = 5
+# mobility de-noising (measured on landed Stage 2: zipline transit = steady 22.0–22.75 m/s runs, std 0.4 m/s)
+MOB_ENEMY_RANGE_M = 40
+MOB_COMBAT_WINDOW_S = 5
+ZIPLINE_SPEED_MS = (20.5, 24.5)
+ZIPLINE_RUN_STD = 1.0
+ZIPLINE_MIN_RUN = 2
 PHASES = [(0, 600, "0-10"), (600, 1200, "10-20"), (1200, 10**6, "20+")]
 
 # normalisation caps for the 0–1 threat vector (raw per-minute rates, ~p90 of an Eternus hero). Replaced by the

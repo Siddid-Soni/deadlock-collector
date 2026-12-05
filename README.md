@@ -8,6 +8,9 @@ uv sync
 uv run collect.py discover [--sample-dem X.dem]      # Stage 0: verify live schemas/endpoints/versions
 uv run collect.py --dry-run                          # Stage 1 + one real replay, prints checks
 uv run collect.py --max-demos 100 --workers 3        # full run; idempotent and resumable
+# long runs from an agent session: run outside the agent's cgroup so turn teardown can't kill it
+systemd-run --user --unit=dlcollect-stage2 --same-dir --collect -p StandardOutput=append:$PWD/data/stage2_run.log \
+  -p StandardError=append:$PWD/data/stage2_run.log $(command -v uv) run collect.py --skip-stage1 --flush-every 5
 uv run collect.py --hero Haze --wide-patch           # hero focus, widened window
 ```
 
@@ -81,8 +84,9 @@ exits non-zero if any are found.
 ```bash
 uv run analyze.py taxonomy --export        # grounded item/hero fact sheets → jobs/taxonomy/<cv>/ (harness agents answer)
 uv run analyze.py all                      # taxonomy ingest → telemetry → EQS → attribution ingest (incremental)
-uv run analyze.py attribute --estimate-cost
-uv run analyze.py attribute --export --limit 60 --escalate-unusual   # Pre-Buy Evidence Packets → jobs/attribution/
+uv run analyze.py all --force-telemetry    # drop the telemetry cache (also automatic when TELEMETRY_VERSION changes)
+uv run analyze.py attribute --estimate-cost [--hero Haze,Venator] [--include-stage1]
+uv run analyze.py attribute --export --limit 60 --escalate-unusual [--hero Haze]   # Pre-Buy Evidence Packets
 uv run analyze.py attribute --ingest       # validate + upsert buy_attributions.parquet
 uv run analyze.py jobs                     # job files still awaiting an agent, with the exact agent prompt
 uv run query.py --hero Haze --enemies "Seven,Abrams,Lady Geist,Warden,Dynamo,Vindicta" \
@@ -101,7 +105,9 @@ reads one file and writes a JSON array. `ingest` validates every record:
 
 Invalid or missing taxonomy records fall back to a deterministic keyword heuristic (`source: "heuristic"`).
 Attribution is upserted on `(match_id, account_id, item_id, buy_time_s)`, and re-exports skip ingested keys.
-`--haiku-model/--sonnet-model` are the model labels written into the job names.
+`--haiku-model/--sonnet-model` are the model labels written into the job names. Attribution defaults to `--stage2-only`: only buys from matches with replay telemetry (incoming damage by attacker/type, CC seconds, 5-min trade-efficiency shift around the buy), because Stage-1-only packets lack that evidence (~1,800 batches for little signal); `--include-stage1` widens it. `--hero a,b` restricts to heroes in your pool. Packets are ordered telemetry → unusual-for-hero → EQS → buy time, so any `--limit N` slice is the highest-value plays.
+
+**Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary` are overridable and are vocab-checked.
 
 Rules enforced in `dlanalyze/io.py`:
 
@@ -126,7 +132,7 @@ Verified units (dry-run replay):
   | 1 | gun | 12 |
   | 2 | spirit (abilities and spirit items) | 15 |
   | 3 | melee | 111 |
-  | 7 | other (Venator crossbow/flashbang) | — |
+  | 7 | resist-ignoring damage, remapped by source (below) | — |
 
 | output | grain | contents |
 |---|---|---|
@@ -145,8 +151,15 @@ Threat axes in `enemy_threat_profiles.parquet`:
 * `spirit_tick_dot`: chains of hits ≤ 75 from the same ability, with gaps ≤ 1.5 s, lasting ≥ 3 s.
 * `hard_cc_lockdown`: victim seconds with disarm/silence/stun/sleep/immobilize/knockdown/hex bits, credited to
   the attacker(s) who hit them in the preceding 2 s.
-* `mobility_airborne`: z more than 4 m above the ±2 s floor, plus 1 s displacements over 15 m/s. This is a proxy:
-  ziplines and ramps also count.
+* `mobility_airborne`: share of combat-context seconds with z > 4 m above the ±2 s floor, plus 1 s displacements
+  over 15 m/s. Combat context = alive and (an alive enemy within 40 m, or own hero damage dealt/taken within ±5 s).
+  Zipline transit is excluded: runs of ≥ 2 s at 20.5–24.5 m/s with within-run std ≤ 1 m/s, ±1 s (measured on the
+  landed replays: steady 22.0–22.75 m/s, std 0.4, median z 1,227 u vs 384 u overall; ≈4% of alive time).
+* Damage types (`dlanalyze/damage.py`): 1/2/3 as-is; any other type (7 so far: Venator's Ira Domini crossbow and
+  Consecrating Grenade, Lady Geist's Soul Exchange, Siphon Bullets, Guided Owl, Develop Queen — up to 30% of a
+  Venator's damage) is resolved by `ability_id` via `items.json`: weapons and weapon-slot items → gun, abilities and
+  other items → spirit (then burst/DoT by hit size and cadence), with pinned `DMG_OVERRIDES`. A warning is logged if
+  any attacker has > 1% of its damage unresolved or in a never-seen type.
 * `sustain_heal`: positive HP% deltas while in combat (hero damage dealt or taken in the last 5 s).
 
 An encounter (`encounters.parquet`) opens when:

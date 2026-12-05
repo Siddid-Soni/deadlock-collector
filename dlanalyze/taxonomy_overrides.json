@@ -1,0 +1,16 @@
+{
+ "_doc": "Manual taxonomy fixes, merged on top of data/analysis/item_taxonomy.json every time taxonomy is regenerated or loaded. Keys are item names, class_names or item ids. 'all' applies to every client_version; 'by_cv' entries (e.g. {\"6897\": {...}}) win over 'all'. Only counter_buckets, is_reactive_counter, execution_tax and mechanics_summary may be overridden; slot/tier/cost always come from items.json.",
+ "all": {
+  "Ethereal Shift": {
+   "is_reactive_counter": true,
+   "counter_buckets": ["spirit_burst", "hard_cc_lockdown", "gun_sustained"],
+   "execution_tax": "timing_critical_active",
+   "_why": "4 s invulnerability is pressed in reaction to burst/CC/focus fire; agent called it non-reactive simple_active"
+  },
+  "Knockdown": {
+   "execution_tax": "simple_active",
+   "_why": "pinned: 2 s delayed stun, no reaction timing needed (agent value kept)"
+  }
+ },
+ "by_cv": {}
+}

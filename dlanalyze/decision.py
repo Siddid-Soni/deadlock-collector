@@ -199,8 +199,10 @@ class Engine:
         fb_nb = self.fb.join(nb.select("match_id", "account_id"), on=["match_id", "account_id"])
         fb_all = self.fb.join(allrows.select("match_id", "account_id"), on=["match_id", "account_id"])
 
-        def gain(item: int) -> tuple[float | None, str]:
+        def gain(item: int, only: str | None = None) -> tuple[float | None, str]:
             for src, rows, fb in (("nb", nb, fb_nb), ("hero", allrows, fb_all)):
+                if only and src != only:
+                    continue
                 ids = set(fb.filter(pl.col("item_id") == item).select("match_id", "account_id").iter_rows())
                 m = rows.with_columns(b=pl.struct("match_id", "account_id").map_elements(
                     lambda s: (s["match_id"], s["account_id"]) in ids, return_dtype=pl.Boolean))
@@ -260,7 +262,7 @@ class Engine:
                     if k2 == r["item_id"] or t2["execution_tax"] != "passive" or \
                             not set(t2["counter_buckets"]) & set(tx["counter_buckets"]) - {"core_scaling_non_counter"}:
                         continue
-                    g2, src2 = gain(k2)
+                    g2, src2 = gain(k2, only=gsrc)       # same population as the original's gain
                     if g2 is not None and g2 >= C.NOOB_GAIN_SHARE * g:
                         row["substitutes"].append(f"{t2['name']} ({g2 / g * 100:.0f}% of gain, {src2})")
                 row["substitutes"] = row["substitutes"][:3]
