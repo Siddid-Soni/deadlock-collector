@@ -251,17 +251,17 @@ class Engine:
                 scored.append((s_ + (0.2 if h in q.fed else 0.0), h))
             prior_targets = [f"{self.hname(h)} ({s_:.2f})" for s_, h in sorted(scored, reverse=True)[:2] if s_ >= 0.5]
             hit = next(((sc, attr[sc][r["item_id"]]) for sc in ("nb", "pool") if r["item_id"] in attr.get(sc, {})), None)
+            scope, tn, attr_targets = None, 0, []
             if hit:
                 scope, e = hit
-                tsrc, tn = "attributed", e["n"]
+                tn = e["n"]
                 tg = sorted(e["p"].items(), key=lambda kv: -kv[1])[:3]  # mean probability over the n attributed buys
-                targets = [f"{self.hname(h)} ({p / tn:.2f})" for h, p in tg]
-                tlabel = f"[attr n={tn}{'' if scope == 'nb' else ' pool'}]"
-                if not targets:
-                    targets = ["none of these enemies"]
+                attr_targets = [f"{self.hname(h)} ({p / tn:.2f})" for h, p in tg]
+            # the readout is [attr n=X] only when the attributions name at least one queried enemy, else [prior]
+            if attr_targets:
+                tsrc, targets, tlabel = "attributed", attr_targets, f"[attr n={tn}]"
             else:
-                scope, tsrc, tn, tlabel = None, "prior", 0, "[prior]" if prior_targets else "-"
-                targets = prior_targets
+                tsrc, targets, tlabel = "prior", prior_targets, "[prior]" if prior_targets else "-"
             # delayed core: the core item whose median is pushed back most among this item's buyers
             buyers = fb_nb.filter(pl.col("item_id") == r["item_id"]).select("match_id", "account_id")
             dc, dmax = None, 0.0
@@ -278,7 +278,7 @@ class Engine:
                    "median_min": round(med / 60, 1) if med else None, "delayed_core": dc,
                    "delay_min": round(dmax, 1) if dc else None, "targets": targets, "target_source": tsrc,
                    "attributed_n": tn, "attributed_scope": scope, "target_label": tlabel,
-                   "prior_targets": prior_targets,
+                   "prior_targets": prior_targets, "attributed_targets": attr_targets,
                    "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": [],
                    "late_game_alts": [], "substitutes_rejected": []}
             if q.noob_mode and g is not None and g > 0:
@@ -383,41 +383,89 @@ class Engine:
 
     # ── engage / avoid ───────────────────────────────────────────────────────────────────────────────────────
     def s2_encounters(self, q: Query) -> pl.DataFrame | None:
-        """Engaged encounters of the queried hero's high-EQS players (eqs ≥ GOOD_EQS), with numbers bucket and WTE.
+        """ALL proximity encounter windows of the queried hero's high-EQS players (eqs ≥ GOOD_EQS), with numbers
+        bucket. Eng% uses every window (walk-aways included); trade/WTE use every window where a fight occurred
+        (pro- OR enemy-initiated), so ambushes and lost duels are not removed by first-hit selection.
         WTE (won the exchange) = survived the 10 s window AND (got the kill OR trade efficiency > 0.5)."""
-        if self.enc is None or not self.enc.height:
+        if self.enc is None or not self.enc.height or "fight_occurred" not in self.enc.columns:
             return None
         bucket = pl.lit(None, pl.String)
         for name, vals in reversed(list(C.S2_BUCKETS.items())):
             bucket = pl.when(pl.col("numbers").is_in(list(vals))).then(pl.lit(name)).otherwise(bucket)
-        return (self.enc.filter((pl.col("hero_id") == q.hero) & pl.col("engaged") & pl.col("trade_eff_10s").is_not_null())
+        return (self.enc.filter(pl.col("hero_id") == q.hero)
                 .join(self.eqs.select("match_id", "account_id", "eqs"), on=["match_id", "account_id"])
                 .filter(pl.col("eqs") >= C.GOOD_EQS)
                 .with_columns(bucket=bucket,
+                              fight=pl.col("fight_occurred") & pl.col("trade_eff_10s").is_not_null(),
                               won=~pl.col("died_10s") & (pl.col("kill_10s") | (pl.col("trade_eff_10s") > 0.5)))
                 .filter(pl.col("bucket").is_not_null()))
 
     @staticmethod
     def _base(x: pl.DataFrame) -> dict:
-        te = x["trade_eff_10s"]
-        return {"trade_eff": round(float(te.mean()), 3), "sd": round(float(te.std() or 0.0), 3),
-                "wte": round(float(x["won"].mean()), 3), "n": x.height,
+        f = x.filter(pl.col("fight"))
+        eng = float(x["engaged"].mean())
+        te = f["trade_eff_10s"]
+        return {"eng": round(eng, 3), "eng_sd": round(math.sqrt(max(eng * (1 - eng), 1e-6)), 3), "n_win": x.height,
+                "trade_eff": round(float(te.mean()), 3) if f.height else None,
+                "sd": round(float(te.std() or 0.0), 3) if f.height > 1 else None,
+                "wte": round(float(f["won"].mean()), 3) if f.height else None, "n_fight": f.height,
                 "players": x.select("match_id", "account_id").unique().height}
 
     @staticmethod
-    def _s2_light(mean: float, n: int, base: dict) -> tuple[str, float, float]:
-        """ENGAGE / AVOID only when the gap to the hero's own high-EQS baseline is both material (|d| ≥ S2_D, in
-        baseline SDs) and beyond ~1 standard error (|z| ≥ S2_Z); anything else is CAREFUL."""
-        sd = base["sd"] or 1.0
-        d = (mean - base["trade_eff"]) / sd
-        z = d * math.sqrt(n)
-        light = ("GREEN" if d >= C.S2_D and z >= C.S2_Z else "RED" if d <= -C.S2_D and z <= -C.S2_Z else "AMBER")
-        return light, d, z
+    def _dz(mean: float, n: int, mu: float, sd: float | None) -> tuple[float, float]:
+        d = (mean - mu) / (sd or 1.0)
+        return d, d * math.sqrt(n)
+
+    def _trade_light(self, mean: float, n: int, base: dict) -> str:
+        d, z = self._dz(mean, n, base["trade_eff"], base["sd"])
+        return "GREEN" if d >= C.S2_D and z >= C.S2_Z else "RED" if d <= -C.S2_D and z <= -C.S2_Z else "AMBER"
+
+    def _s2_judge(self, x: pl.DataFrame, base: dict) -> dict:
+        """Combine Eng% (all windows) and unbiased trade (all fights), each vs the hero's high-EQS baseline in the
+        same bucket. A test is 'significant' when |d| ≥ S2_D (baseline SDs) AND |z| ≥ S2_Z (standard errors).
+          trade low                         → AVOID  "loses trades"
+          Eng% low, trade high              → CAREFUL "selective" (pros pick their spots; good when they do)
+          Eng% low otherwise                → AVOID  "walks away"
+          trade high                        → ENGAGE "wins trades"
+          Eng% high, trade known & not low  → ENGAGE "takes fights"
+          else                              → CAREFUL"""
+        f = x.filter(pl.col("fight"))
+        eng = float(x["engaged"].mean())
+        dE, zE = self._dz(eng, x.height, base["eng"], base["eng_sd"])
+        eng_lo, eng_hi = dE <= -C.S2_D and zE <= -C.S2_Z, dE >= C.S2_D and zE >= C.S2_Z
+        cell = {"n_win": x.height, "eng": round(eng, 2), "eng_delta": round(eng - base["eng"], 2), "eng_d": round(dE, 2),
+                "eng_z": round(zE, 2), "n_fight": f.height, "trade_eff": None, "delta": None, "d": None, "z": None,
+                "wte": None, "source": C.SRC_S2}
+        tr_lo = tr_hi = False
+        if f.height >= C.S2_MIN_N and base.get("trade_eff") is not None:
+            m = float(f["trade_eff_10s"].mean())
+            dT, zT = self._dz(m, f.height, base["trade_eff"], base["sd"])
+            tr_lo, tr_hi = dT <= -C.S2_D and zT <= -C.S2_Z, dT >= C.S2_D and zT >= C.S2_Z
+            cell |= {"trade_eff": round(m, 2), "delta": round(m - base["trade_eff"], 2), "d": round(dT, 2),
+                     "z": round(zT, 2), "wte": round(float(f["won"].mean()), 2)}
+        if tr_lo:
+            light, tag = "RED", "loses trades"
+        elif eng_lo:
+            light, tag = ("AMBER", "selective") if tr_hi else ("RED", "walks away")
+        elif tr_hi:
+            light, tag = "GREEN", "wins trades"
+        elif eng_hi and cell["trade_eff"] is not None:
+            light, tag = "GREEN", "takes fights"
+        else:
+            light, tag = "AMBER", ""
+        cell |= {"light": light, "tag": tag,
+                 "by_phase": {ph: {"n_win": y.height, "eng": round(float(y["engaged"].mean()), 2),
+                                   "n_fight": int(y["fight"].sum()),
+                                   "trade_eff": round(float(y.filter(pl.col("fight"))["trade_eff_10s"].mean()), 2)
+                                   if y["fight"].any() else None}
+                              for ph in [p_[2] for p_ in C.PHASES] if (y := x.filter(pl.col("phase") == ph)).height}}
+        return cell
 
     def traffic_light(self, q: Query, allrows: pl.DataFrame) -> tuple[list[dict], dict]:
-        """Per enemy: [S2] lights for 1v1 and Group (2v1_adv + teamfight) encounters, calibrated against the hero's
-        own high-EQS baseline in the same bucket, plus the [S1] overall EQS light (fallback when [S2] is thin).
-        Item-spike flips need the sample floors (S2 ≥ FLIP_MIN_S2 encounters, S1 ≥ FLIP_MIN_S1 matches, in BOTH
+        """Per enemy: [S2] lights for 1v1 and Group (2v1_adv + teamfight) encounter windows from Eng% and unbiased
+        trade, each calibrated against the hero's own high-EQS baseline in the same bucket (see _s2_judge), plus
+        the [S1] overall EQS light (fallback when [S2] is thin).
+        Item-spike flips need the sample floors (S2 ≥ FLIP_MIN_S2 fights, S1 ≥ FLIP_MIN_S1 matches, in BOTH
         buckets), |Δ| ≥ FLIP_MIN_DELTA and a colour change; everything else is listed in `flips_suppressed`."""
         def s1_color(v):
             return None if v is None else ("GREEN" if v >= 0.55 else "RED" if v <= 0.45 else "AMBER")
@@ -427,21 +475,16 @@ class Engine:
         if e2 is not None and e2.height:
             for bk in C.S2_BUCKETS:
                 x = e2.filter(pl.col("bucket") == bk)
-                if x.height >= C.S2_MIN_N:
+                if x.height >= C.S2_MIN_N and x["fight"].sum() >= C.S2_MIN_N:
                     base[bk] = self._base(x)
             base["s2_all"] = self._base(e2)
 
         def s2_cell(x: pl.DataFrame, bk: str) -> dict | None:
+            if not x.height:
+                return None
             if bk not in base or x.height < C.S2_MIN_N:
-                return {"n": x.height, "light": None, "source": C.SRC_S2} if x.height else None
-            m = float(x["trade_eff_10s"].mean())
-            light, d, z = self._s2_light(m, x.height, base[bk])
-            return {"trade_eff": round(m, 2), "delta": round(m - base[bk]["trade_eff"], 2), "d": round(d, 2),
-                    "z": round(z, 2), "wte": round(float(x["won"].mean()), 2), "n": x.height, "light": light,
-                    "source": C.SRC_S2,
-                    "by_phase": {ph: {"trade_eff": round(float(y["trade_eff_10s"].mean()), 2), "n": y.height}
-                                 for ph in [p_[2] for p_ in C.PHASES]
-                                 if (y := x.filter(pl.col("phase") == ph)).height}}
+                return {"n_win": x.height, "light": None, "source": C.SRC_S2}
+            return self._s2_judge(x, base[bk])
 
         def suppressed(item, src, label, n_pre, n_post, why):
             return {"item": self.iname(item), "source": src, "n_pre": n_pre, "n_post": n_post, "reason": why,
@@ -472,12 +515,13 @@ class Engine:
                 for bk in C.S2_BUCKETS:
                     row[bk] = s2_cell(eh.filter(pl.col("bucket") == bk), bk)
                 for item in q.fed.get(h, []):
-                    has = eh.filter(pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
-                    no = eh.filter(~pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
+                    fights = eh.filter(pl.col("fight"))           # unbiased: pro- and enemy-initiated fights
+                    has = fights.filter(pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
+                    no = fights.filter(~pl.col("items_b").list.contains(item))["trade_eff_10s"].to_numpy()
                     if not (len(has) or len(no)) or "s2_all" not in base:
                         continue
                     f, sup = flip_or_suppress(item, C.SRC_S2, "", "trade", no, has, C.FLIP_MIN_S2,
-                                              lambda m, n: self._s2_light(m, n, base["s2_all"])[0])
+                                              lambda m, n: self._trade_light(m, n, base["s2_all"]))
                     (row["flips"].append(f) if f else row["flips_suppressed"].append(sup))
             w = allrows.filter(pl.col("enemy_hero_ids").list.contains(h))
             if w.height >= 5:

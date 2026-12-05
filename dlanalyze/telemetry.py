@@ -19,7 +19,8 @@ OUT = {"threat": C.ANALYSIS / "enemy_threat_profiles.parquet",
        "playstyle": C.ANALYSIS / "_playstyle_raw.parquet",
        "encounters": C.ANALYSIS / "encounters.parquet",
        "raw_threat": C.ANALYSIS / "_threat_raw.parquet"}
-TELEMETRY_VERSION = 2   # v2: combat-context mobility without ziplines; dmg_type 7 remapped
+TELEMETRY_VERSION = 3   # v2: combat-context mobility without ziplines; dmg_type 7 remapped
+                        # v3: encounters gain enemy_engaged / fight_occurred / initiator (unbiased engage + trade)
 ENC_VISIBLE_MAX_M = 60     # an enemy shown on the minimap only opens an encounter inside sniper range
 ENC_GAP_S = 3              # a pair's window re-opens after ≥ 3 s with the condition false
 FIGHT_GAP_S = 6.0
@@ -293,7 +294,11 @@ def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: p
                 t_first=pl.col("t_sec").filter(pl.col("victim_id") == pl.col("account_id_b")).min()))
     in_ = (base.join(dd_, left_on="account_id", right_on="victim_id")
            .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
-           .group_by("t", "account_id", "account_id_b").agg(d_in=pl.col("dmg").sum()))
+           .group_by("t", "account_id", "account_id_b").agg(
+               d_in=pl.col("dmg").sum(),
+               enemy_engaged=((pl.col("attacker_id") == pl.col("account_id_b"))
+                              & (pl.col("t_sec") < pl.col("t") + C.ENGAGE_S)).any(),
+               t_first_in=pl.col("t_sec").filter(pl.col("attacker_id") == pl.col("account_id_b")).min()))
     kk = kills.select("attacker_id", "victim_id", "t_sec")
     died = (base.join(kk, left_on="account_id", right_on="victim_id")
             .filter((pl.col("t_sec") >= pl.col("t")) & (pl.col("t_sec") < pl.col("t") + C.TRADE_S))
@@ -305,12 +310,19 @@ def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: p
     enc = (enc.join(out_, on=k3, how="left").join(in_, on=k3, how="left").join(died, on=k3, how="left")
            .join(killed, on=k3, how="left")
            .with_columns(pl.col("d_out").fill_null(0), pl.col("d_in").fill_null(0),
-                         pl.col("engaged").fill_null(False), pl.col("died_10s").fill_null(False),
+                         pl.col("engaged").fill_null(False), pl.col("enemy_engaged").fill_null(False),
+                         pl.col("died_10s").fill_null(False),
                          pl.col("kill_10s").fill_null(False)))
     enc = enc.with_columns(
         trade_eff_10s=pl.when(pl.col("d_out") + pl.col("d_in") > 0)
         .then(pl.col("d_out") / (pl.col("d_out") + pl.col("d_in"))),
-        engage_delay_s=pl.col("t_first") - pl.col("t"))
+        engage_delay_s=pl.col("t_first") - pl.col("t"),
+        # engaged = A hit B ≤ 5 s (A's willingness to engage); enemy_engaged = B hit A ≤ 5 s; a fight happened if
+        # either did. initiator = who landed the first A↔B hit in the window ("a" | "b" | null).
+        fight_occurred=pl.col("engaged") | pl.col("enemy_engaged"),
+        initiator=pl.when(pl.col("t_first").is_not_null() & (pl.col("t_first_in").is_null()
+                                                             | (pl.col("t_first") <= pl.col("t_first_in"))))
+        .then(pl.lit("a")).when(pl.col("t_first_in").is_not_null()).then(pl.lit("b")))
     # item snapshots
     iv = _inventory_intervals(ie)
     snap = lambda who, name: (enc.select("t", "account_id", "account_id_b", key=pl.col(who))
@@ -320,7 +332,7 @@ def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: p
     enc = enc.join(snap("account_id", "items_a"), on=k3, how="left").join(snap("account_id_b", "items_b"), on=k3,
                                                                            how="left")
     enc = enc.with_columns(pl.lit(mid, pl.UInt64).alias("match_id"), phase=_phase_expr("t"),
-                           dist_m=(pl.col("dist") / C.U_PER_M).round(1)).drop("dist", "t_first")
+                           dist_m=(pl.col("dist") / C.U_PER_M).round(1)).drop("dist", "t_first", "t_first_in")
     return ps, enc.rename({"t": "t_sec", "account_id_b": "enemy_account_id", "hero_id_b": "enemy_hero_id",
                            "hp": "hp_a", "hp_b": "hp_b"})
 

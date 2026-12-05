@@ -89,18 +89,16 @@ def render(res: dict) -> None:
                   f"{r['slot']}/{r['tier']}", ", ".join(b.replace('_', ' ') for b in r["counters"]),
                   f"{r['nb_pick']:.0%}", f"{r['base_pick']:.0%}", f"{r['lift']:.1f}×",
                   str(r["median_min"] or "-"),
-                  (f"{TLABEL.get(r['target_source'], '')}{escape(r['target_label'])}[/] {', '.join(r['targets'])}"
-                   + (f" · [dim]\\[prior] {', '.join(r['prior_targets'])}[/]"
-                      if r["target_source"] == "attributed" and r["targets"] == ["none of these enemies"]
-                      and r.get("prior_targets") else "")) if r["targets"] else "-",
+                  f"{TLABEL.get(r['target_source'], '')}{escape(r['target_label'])}[/] {', '.join(r['targets'])}"
+                  if r["targets"] else "-",
                   f"{r['delayed_core']} (+{r['delay_min']}m)" if r["delayed_core"] else "-",
                   f"{r['eqs_gain']:+.2f} ({r['eqs_gain_src']})" if r["eqs_gain"] is not None else "-",
                   "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-")
     con.print(t)
     con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets: \\[attr n=X] = mean "
-              "probability over X harness-agent pre-buy attributions of this item in the neighbourhood (\\[attr n=X "
-              "pool] = whole hero pool when the neighbourhood has none) · \\[prior] = taxonomy bucket × enemy threat "
-              "prior (no attributed buys) · drop-in = same/lower tier, bought "
+              "probability over X harness-agent pre-buy attributions of this item (neighbourhood, else hero pool; "
+              "--json attributed_scope), shown only when they name a queried enemy · \\[prior] = taxonomy bucket × "
+              "enemy threat prior · drop-in = same/lower tier, bought "
               f"within ±{C.NOOB_MAX_BUY_GAP_MIN:g} min, lower execution tax, ≥{C.NOOB_GAIN_SHARE:.0%} of the EQS gain "
               "on the same population; late-game alts are higher-tier passives for the same threat (timing tradeoff)[/]")
     if res["delayed_core"]:
@@ -124,21 +122,25 @@ def render(res: dict) -> None:
     con.print(t)
 
     base = res.get("engage_baseline") or {}
-    bl = lambda k, lbl: (f"{lbl} trade {base[k]['trade_eff']:.2f} ±{base[k]['sd']:.2f}, WTE {base[k]['wte']:.0%}, "
-                         f"n{base[k]['n']}" if k in base else f"{lbl} n/a")
-    t = Table(title=f"5 · Engage / Avoid  —  {q['hero']} high-EQS [S2] baseline: {bl('1v1', '1v1')} · "
+    bl = lambda k, lbl: (f"{lbl} Eng {base[k]['eng']:.0%} (n{base[k]['n_win']}) · trade {base[k]['trade_eff']:.2f} "
+                         f"±{base[k]['sd']:.2f}, WTE {base[k]['wte']:.0%} (n{base[k]['n_fight']})"
+                         if k in base else f"{lbl} n/a")
+    t = Table(title=f"5 · Engage / Avoid  —  {q['hero']} high-EQS [S2] baseline: {bl('1v1', '1v1')}  |  "
                     f"{bl('group', 'Group')}", header_style="bold")
-    for c in ("enemy", "[S2] 1v1  (trade Δ vs base, WTE)", "[S2] Group  (2v1_adv + teamfight)", "[S1] overall EQS",
-              "item-spike flips", "source"):
+    for c in ("enemy", "[S2] 1v1", "[S2] Group  (2v1_adv + teamfight)", "[S1] overall EQS", "item-spike flips",
+              "source"):
         t.add_column(escape(c), overflow="fold")
 
     def s2(c):
         if not c:
             return "-"
         if c.get("light") is None:
-            return f"[dim]{TAG[C.SRC_S2]} n{c['n']} < {C.S2_MIN_N}[/]"
-        return (f"{TAG[C.SRC_S2]} {LIGHT[c['light']]} {c['trade_eff']:.2f} (Δ{c['delta']:+.2f}, WTE {c['wte']:.0%}, "
-                f"n{c['n']})")
+            return f"[dim]{TAG[C.SRC_S2]} {c['n_win']} windows < {C.S2_MIN_N}[/]"
+        tag = f" [bold]{c['tag']}[/]" if c["tag"] else ""
+        eng = f"Eng {c['eng']:.0%} ({c['eng_delta'] * 100:+.0f}pp, n{c['n_win']})"
+        tr = (f"trade {c['trade_eff']:.2f} ({c['delta']:+.2f}, WTE {c['wte']:.0%}, n{c['n_fight']})"
+              if c["trade_eff"] is not None else f"[dim]trade n{c['n_fight']} < {C.S2_MIN_N}[/]")
+        return f"{TAG[C.SRC_S2]} {LIGHT[c['light']]}{tag} · {eng} · {tr}"
 
     for r in res["engage_avoid"]:
         o = r["overall"]
@@ -148,12 +150,15 @@ def render(res: dict) -> None:
                   f"{TAG[C.SRC_S1]} {LIGHT[o['light']]} {o['eqs_vs_enemy']} (n{o['n']})" if o else "-",
                   "; ".join(flips) or "-", r["source"])
     con.print(t)
-    con.print(f"[dim]\\[S2] = replay telemetry: engaged encounters of {q['hero']}'s high-EQS players (EQS ≥ "
-              f"{C.GOOD_EQS}), 1v1 vs Group (2v1_adv + teamfight; 1v2_disadv excluded). Lights are relative to that "
-              f"baseline in the same bucket: ENGAGE/AVOID need |Δ| ≥ {C.S2_D}σ AND ≥ {C.S2_Z:g} standard error, else "
-              f"CAREFUL; n < {C.S2_MIN_N} = no light. WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
-              f"metadata-only EQS estimate (absolute 0.45/0.55 cutoffs). Flips need ≥{C.FLIP_MIN_S2} encounters \\[S2] "
-              f"/ ≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change.[/]")
+    con.print(f"[dim]\\[S2] = replay telemetry for {q['hero']}'s high-EQS players (EQS ≥ {C.GOOD_EQS}), 1v1 vs Group "
+              f"(2v1_adv + teamfight; 1v2_disadv excluded). Eng% = share of ALL proximity windows (walk-aways included) "
+              f"where the pro dealt damage within 5 s; trade/WTE = every fight in a window, pro- OR enemy-initiated "
+              f"(no first-hit bias). Both are compared with the baseline above in the same bucket; a shift counts when "
+              f"|d| ≥ {C.S2_D}σ AND ≥ {C.S2_Z:g} SE. AVOID = loses trades, or walks away (low Eng%, trade not "
+              f"better); CAREFUL selective = low Eng% but wins the fights it takes; ENGAGE = wins trades, or takes "
+              f"more fights without trading worse. WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
+              f"metadata-only EQS estimate (absolute 0.45/0.55 cutoffs). Flips need ≥{C.FLIP_MIN_S2} fights \\[S2] / "
+              f"≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change.[/]")
 
 
 if __name__ == "__main__":

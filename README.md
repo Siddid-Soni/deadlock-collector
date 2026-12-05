@@ -246,10 +246,11 @@ It prints five sections:
 1. Receipts.
 2. Counter-item diff. Lift = weighted neighbourhood pick / hero base pick, shown when ≥ 1.5. The table also gives
    the median minute and targets tagged with their provenance: `[attr n=X]` is the mean probability over X
-   harness-agent attributions of that item in the neighbourhood (`[attr n=X pool]` is the whole hero pool when the
+   harness-agent attributions of that item in the neighbourhood (the whole hero pool when the
    neighbourhood has none), and `[prior]` is the taxonomy bucket × enemy threat prior used when no attributed buy
-   exists. When the attributions name none of the queried enemies, the `[prior]` readout is shown next to them.
-   `--json`: `target_source: "attributed" | "prior"`, `attributed_n`, `attributed_scope`, `prior_targets`. The table also gives the
+   exists. The terminal shows `[attr n=X]` only when the attributions name at least one queried enemy;
+   otherwise it shows `[prior]`. `--json`: `target_source` (the readout shown), `attributed_n`, `attributed_scope`
+   (`nb` | `pool`), `attributed_targets`, `prior_targets`. The table also gives the
    delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob drop-in substitutes. A
    drop-in must share a non-scaling counter bucket and have `sub.tier ≤ orig.tier`, a median buy minute within
    ±5 min of the original's, a strictly lower execution tax (passive/simple_active for timing_critical_active,
@@ -261,14 +262,22 @@ It prints five sections:
 4. Playstyle shift.
 5. Engage/Avoid per enemy. Every light and flip is tagged `[S2]` (replay telemetry) or `[S1]` (metadata-only
    EQS estimate), and `--json` carries `source: "stage2_telemetry" | "stage1_estimate"`.
-   * `[S2] 1v1` and `[S2] Group` (`2v1_adv` + `teamfight`; `1v2_disadv` is in neither) use the engaged encounters
-     of the queried hero's high-EQS players (EQS ≥ 0.5). Raw engaged trade efficiency sits well above 0.5 for
-     everyone (population 1v1 mean ≈ 0.66, because "engaged" means A hit B first). Each light is therefore relative
-     to the hero's own high-EQS baseline in the same bucket, printed in the section header. With `Δ` = matchup mean
-     − baseline mean, `d = Δ/σ` and `z = d·√n`, ENGAGE needs `d ≥ 0.25` and `z ≥ 1`, AVOID needs `d ≤ −0.25` and
-     `z ≤ −1`, and everything else is CAREFUL. Fewer than 5 encounters gives no light. Cells show trade, `Δ`, WTE
-     (survived 10 s and (kill or trade > 0.5)) and n. `--json`: `1v1` / `group` cells with `trade_eff, delta, d, z, wte, n, light, source, by_phase`, plus `engage_baseline`.
+   * `[S2] 1v1` and `[S2] Group` (`2v1_adv` + `teamfight`; `1v2_disadv` is in neither) use ALL proximity
+     encounter windows of the queried hero's high-EQS players (EQS ≥ 0.5), with two metrics:
+     * **Eng%** (willingness to engage) = share of all windows, walk-aways included, where the pro dealt damage
+       within 5 s (`engaged`). The sample floor is the window count `n_win`, so 2 fights in 20 windows reads as
+       low Eng% rather than "too few".
+     * **trade / WTE** come from every window where a fight occurred (`fight_occurred` = pro- OR enemy-initiated,
+       `enemy_engaged` = the enemy hit the pro within 5 s). Restricting to pro-initiated fights biased trade
+       upward (population 1v1: 0.66 engaged-only vs 0.53 all fights; initiators split ~50/50).
+     Each metric is compared with the hero's own high-EQS baseline in the same bucket (printed in the section
+     header). A shift counts when `|d| ≥ 0.25` (baseline SDs; binomial SD for Eng%) AND `|z| ≥ 1` (standard
+     errors). Fewer than 5 windows gives no light. Decision: trade low → AVOID *loses trades*; Eng% low and trade
+     high → CAREFUL *selective*; Eng% low otherwise → AVOID *walks away*; trade high → ENGAGE *wins trades*; Eng%
+     high with trade known and not low → ENGAGE *takes fights*; else CAREFUL. `--json`: `1v1` / `group` cells with
+     `n_win, eng, eng_delta, eng_d, eng_z, n_fight, trade_eff, delta, d, z, wte, light, tag, by_phase`, plus
+     `engage_baseline`. `engaged` keeps its old meaning, so Stage 2 EQS and the attribution packets are unchanged.
    * `[S1] overall` = mean EQS vs that enemy with absolute 0.45/0.55 cutoffs. It is the fallback when `[S2]` is thin.
-   * Item-spike flips need the sample floors (`[S2]` ≥ 8 engaged encounters, `[S1]` ≥ 15 matches, in BOTH the pre-
+   * Item-spike flips need the sample floors (`[S2]` ≥ 8 fights (unbiased), `[S1]` ≥ 15 matches, in BOTH the pre-
      and post-item buckets), an effect size `|Δ| ≥ 0.08`, and a colour change. Anything else is shown dimmed as
      `suppressed (reason)` (`flips_suppressed` in `--json`).
