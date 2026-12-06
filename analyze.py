@@ -4,12 +4,14 @@ LLM steps (item taxonomy, hero threat priors, buy attribution) never call an API
 Claude Code harness subagents answer, then `ingest` validates the agents' JSON. Typical loop:
 
     uv run analyze.py taxonomy --export            # → data/analysis/jobs/taxonomy/<cv>/*.json  (agents answer)
-    uv run analyze.py all                          # taxonomy ingest → telemetry → EQS → attribution ingest
+    uv run analyze.py all                          # taxonomy ingest → items → telemetry → EQS → farming → attribution ingest
     uv run analyze.py attribute --estimate-cost
     uv run analyze.py attribute --export --limit 60 --escalate-unusual   # (agents answer)
     uv run analyze.py attribute --ingest
     uv run analyze.py jobs                         # pending job files + the one-line agent prompt for each
     uv run analyze.py status                       # collector progress/ETA, indexing + attribution backlog per hero
+    uv run analyze.py validate                     # item-spend / zone / Boon / Pos / cooldown-wait validation report
+    uv run analyze.py key-abilities                # re-derive key_abilities.json (ultimates + empirical CC)
 """
 from __future__ import annotations
 
@@ -20,7 +22,11 @@ import time
 
 from dlanalyze import attribution as A
 from dlanalyze import config as C
+from dlanalyze import farming as F
+from dlanalyze import gamedata as G
 from dlanalyze import io
+from dlanalyze import items_state as IS
+from dlanalyze import report as R
 from dlanalyze import scoring as S
 from dlanalyze import taxonomy as T
 from dlanalyze import telemetry as TL
@@ -51,6 +57,22 @@ def cmd_telemetry(a) -> None:
 
 def cmd_score(a) -> None:
     S.run(log=log)
+
+
+def cmd_items(a) -> None:
+    IS.run(log=log)
+
+
+def cmd_farming(a) -> None:
+    F.run(log=log)
+
+
+def cmd_validate(a) -> None:
+    R.run(log=log)
+
+
+def cmd_key_abilities(a) -> None:
+    G.discover_key_abilities(write=not a.dry_run, log=log)
 
 
 def cmd_attribute(a) -> None:
@@ -194,9 +216,11 @@ def cmd_all(a) -> None:
     cv = a.cv or io.latest_cv()
     if not (C.ANALYSIS / "item_taxonomy.json").exists():
         log(f"[taxonomy] cv {cv}: {T.run(cv)}")
+    cmd_items(a)
     cmd_telemetry(a)
     log(f"[taxonomy] cv {cv} (hero priors blended with telemetry): {T.run(cv, TL.empirical_hero_threats())}")
     cmd_score(a)
+    cmd_farming(a)
     if any(A.JOB_DIR.glob("attr_*.json")):
         A.ingest(log=log)
 
@@ -212,6 +236,15 @@ def main(argv=None) -> int:
     t.add_argument("--rebuild", "--force-telemetry", dest="rebuild", action="store_true")
     t.set_defaults(fn=cmd_telemetry)
     sub.add_parser("score", help="player_eqs.parquet").set_defaults(fn=cmd_score)
+    sub.add_parser("items", help="item_spend.parquet + spike_timing.parquet (W/V/S spend, 4.8k, actives)").set_defaults(
+        fn=cmd_items)
+    sub.add_parser("farming", help="farming_benchmarks.parquet (soul pace, dead time, wave crowding)").set_defaults(
+        fn=cmd_farming)
+    sub.add_parser("validate", help="validation report for items / zones / Boon / Pos / cooldown-wait").set_defaults(
+        fn=cmd_validate)
+    t = sub.add_parser("key-abilities", help="re-derive dlanalyze/key_abilities.json from landed replays")
+    t.add_argument("--dry-run", action="store_true")
+    t.set_defaults(fn=cmd_key_abilities)
     t = sub.add_parser("attribute", help="buy attribution via harness agents")
     t.add_argument("--estimate-cost", action="store_true")
     t.add_argument("--export", action="store_true")
@@ -235,7 +268,7 @@ def main(argv=None) -> int:
     t.add_argument("--no-heroes", action="store_true", help="skip the per-hero backlog table (faster)")
     t.set_defaults(fn=cmd_status)
     sub.add_parser("jobs", help="list job files without results").set_defaults(fn=cmd_jobs)
-    t = sub.add_parser("all", help="taxonomy ingest → telemetry → EQS → attribution ingest")
+    t = sub.add_parser("all", help="taxonomy ingest → items → telemetry → EQS → farming → attribution ingest")
     t.add_argument("--cv", type=int)
     t.add_argument("--rebuild", "--force-telemetry", dest="rebuild", action="store_true",
                    help="drop the telemetry cache and recompute every landed Stage 2 match")

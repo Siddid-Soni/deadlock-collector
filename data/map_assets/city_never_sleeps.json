@@ -1,0 +1,1551 @@
+{
+ "_doc": "City Never Sleeps zone geometry in Source 2 units (1 m = 39.37 u). Team 0 spawns at y\u2248-10100, team 1 at y\u2248+10300; the map is point-symmetric about (0,0). Lanes: assigned_lane 1 = York (yellow zipline, x\u2248-7300), 4 = Broadway (blue, x\u22480), 6 = Greenwich (green, x\u2248+7300).",
+ "_provenance": {
+  "source": "api.deadlock-api.com/v1/assets/map (fetched 2026-12-06; map radius 10752). Entity positions (rifts, bridge buffs, urn, shops, sentries, camps) are world coordinates. objective_positions are minimap-relative: x = left*21504-10752, y = 10752-top*21504, then shifted by (+1075, -1075) to the replay frame.",
+  "objective_offset_fit": "Every team0/team1 objective pair (patrons, guardians, walkers) sums to (-2150\u00b160, +2150\u00b140) in the raw frame, i.e. a constant (-1075, +1075) offset; entity positions are exactly point-symmetric about (0,0). Empirical check on 151 non-hero-killer deaths in 121 landed Stage 2 replays: 53.0% lie within 30 m of an enemy Guardian/Walker after the correction vs 7.3% uncorrected (free grid search best: 53.6% at (-975, +750)).",
+  "lanes": "Stage 1 assigned_lane x Stage 2 laning positions (t 120-420 s): lane 1 median x -7496/-7044 (team 0/1), lane 4 -4/16, lane 6 7001/7362.",
+  "spawns": "median state_1hz position at t <= 3 s",
+  "midboss": "state_1hz positions after 15:00 within 500 u of (0,0) have median z -781 (p10 -832) vs +384 at 1500-2500 u: the pit floor.",
+  "radii": "walker/guardian 30 m, patron 40 m + 30 m around spawn, rift bubble 35 m, mid-boss pit 30 m with z <= 0",
+  "lane_paths": "zipline P0 polylines (origin + P0_points) from the same asset, resampled every ~400 u; 'on lane' = within lane_corridor_m of the polyline"
+ },
+ "walkers": [
+  {
+   "team": 0,
+   "lane": "york",
+   "lane_color": "yellow",
+   "assigned_lane": 1,
+   "pos": [
+    -6273,
+    -4735
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 0,
+   "lane": "broadway",
+   "lane_color": "blue",
+   "assigned_lane": 4,
+   "pos": [
+    -1288,
+    -3473
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 0,
+   "lane": "greenwich",
+   "lane_color": "green",
+   "assigned_lane": 6,
+   "pos": [
+    5627,
+    -5060
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "york",
+   "lane_color": "yellow",
+   "assigned_lane": 1,
+   "pos": [
+    -5417,
+    5024
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "broadway",
+   "lane_color": "blue",
+   "assigned_lane": 4,
+   "pos": [
+    1288,
+    3473
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "greenwich",
+   "lane_color": "green",
+   "assigned_lane": 6,
+   "pos": [
+    6445,
+    4776
+   ],
+   "radius": 1181
+  }
+ ],
+ "guardians": [
+  {
+   "team": 0,
+   "lane": "york",
+   "assigned_lane": 1,
+   "pos": [
+    -8193,
+    -1856
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 0,
+   "lane": "broadway",
+   "assigned_lane": 4,
+   "pos": [
+    0,
+    -1791
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 0,
+   "lane": "greenwich",
+   "assigned_lane": 6,
+   "pos": [
+    7040,
+    -1985
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "york",
+   "assigned_lane": 1,
+   "pos": [
+    -7041,
+    1985
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "broadway",
+   "assigned_lane": 4,
+   "pos": [
+    0,
+    1791
+   ],
+   "radius": 1181
+  },
+  {
+   "team": 1,
+   "lane": "greenwich",
+   "assigned_lane": 6,
+   "pos": [
+    8128,
+    1856
+   ],
+   "radius": 1181
+  }
+ ],
+ "patrons": [
+  {
+   "team": 0,
+   "pos": [
+    -1280,
+    -8034
+   ],
+   "radius": 1575,
+   "spawn": [
+    -1274,
+    -10123
+   ],
+   "spawn_radius": 1181
+  },
+  {
+   "team": 1,
+   "pos": [
+    1279,
+    8049
+   ],
+   "radius": 1575,
+   "spawn": [
+    1278,
+    10295
+   ],
+   "spawn_radius": 1181
+  }
+ ],
+ "midboss": {
+  "pos": [
+   0,
+   0,
+   -830
+  ],
+  "radius": 1181,
+  "z_max": 0
+ },
+ "rift_bridges": [
+  {
+   "lane": "york",
+   "pos": [
+    -7648,
+    0,
+    420
+   ],
+   "radius": 1378
+  },
+  {
+   "lane": "greenwich",
+   "pos": [
+    7648,
+    0,
+    420
+   ],
+   "radius": 1378
+  }
+ ],
+ "bridge_buffs": [
+  [
+   -3936,
+   136,
+   912
+  ],
+  [
+   3936,
+   -128,
+   912
+  ]
+ ],
+ "soul_urn_pads": [
+  [
+   -6592,
+   -8,
+   192
+  ],
+  [
+   6304,
+   -96,
+   192
+  ]
+ ],
+ "soul_urn_spawns": [
+  [
+   -6584,
+   0,
+   144
+  ],
+  [
+   -4544,
+   2560,
+   656
+  ],
+  [
+   -3680,
+   -3072,
+   384
+  ],
+  [
+   4288,
+   -2688,
+   271
+  ],
+  [
+   5696,
+   1600,
+   270
+  ],
+  [
+   6304,
+   -96,
+   144
+  ]
+ ],
+ "shops": [
+  {
+   "kind": "lane",
+   "team": 0,
+   "pos": [
+    -8832,
+    -1944,
+    312
+   ]
+  },
+  {
+   "kind": "lane",
+   "team": 1,
+   "pos": [
+    -6432,
+    1760,
+    312
+   ]
+  },
+  {
+   "kind": "secret",
+   "team": null,
+   "pos": [
+    -3920,
+    1120,
+    -80
+   ]
+  },
+  {
+   "kind": "lane",
+   "team": 1,
+   "pos": [
+    -910,
+    1248,
+    440
+   ]
+  },
+  {
+   "kind": "base",
+   "team": 0,
+   "pos": [
+    -752,
+    -10714,
+    1142
+   ]
+  },
+  {
+   "kind": "lane",
+   "team": 0,
+   "pos": [
+    1024,
+    -1248,
+    440
+   ]
+  },
+  {
+   "kind": "secret",
+   "team": null,
+   "pos": [
+    3920,
+    -1120,
+    -80
+   ]
+  },
+  {
+   "kind": "lane",
+   "team": 0,
+   "pos": [
+    6432,
+    -1760,
+    312
+   ]
+  },
+  {
+   "kind": "lane",
+   "team": 1,
+   "pos": [
+    8832,
+    1944,
+    312
+   ]
+  }
+ ],
+ "neutral_camps": [
+  {
+   "name": "chinatown_bell_1",
+   "kind": "vault",
+   "pos": [
+    3248,
+    -1888,
+    2499
+   ]
+  },
+  {
+   "name": "dock_camp",
+   "kind": "strong",
+   "pos": [
+    -9248,
+    0,
+    289
+   ]
+  },
+  {
+   "name": "slums_garage_down_camp",
+   "kind": "medium",
+   "pos": [
+    -3318,
+    -1260,
+    256
+   ]
+  },
+  {
+   "name": "dock_authority_camp",
+   "kind": "weak",
+   "pos": [
+    -7168,
+    -1280,
+    264
+   ]
+  },
+  {
+   "name": "park_chapel_camp",
+   "kind": "medium",
+   "pos": [
+    7936,
+    -2288,
+    257
+   ]
+  },
+  {
+   "name": "park_gate_camp",
+   "kind": "strong",
+   "pos": [
+    9184,
+    0,
+    256
+   ]
+  },
+  {
+   "name": "theater_upstairs_02_camp",
+   "kind": "medium",
+   "pos": [
+    4736,
+    3728,
+    944
+   ]
+  },
+  {
+   "name": "park_club_camp",
+   "kind": "weak",
+   "pos": [
+    6304,
+    964,
+    264
+   ]
+  },
+  {
+   "name": "construction_camp",
+   "kind": "medium",
+   "pos": [
+    -7959,
+    2040,
+    262
+   ]
+  },
+  {
+   "name": "slums_garage_up_camp",
+   "kind": "vault",
+   "pos": [
+    -3264,
+    -1600,
+    564
+   ]
+  },
+  {
+   "name": "basketball_camp",
+   "kind": "strong",
+   "pos": [
+    -4916,
+    -1792,
+    264
+   ]
+  },
+  {
+   "name": "slums_bodega_down_camp",
+   "kind": "medium",
+   "pos": [
+    -5024,
+    -680,
+    -128
+   ]
+  },
+  {
+   "name": "theater_stage_01_camp",
+   "kind": "strong",
+   "pos": [
+    4544,
+    1856,
+    256
+   ]
+  },
+  {
+   "name": "theater_balcony_camp",
+   "kind": "vault",
+   "pos": [
+    4160,
+    2784,
+    1008
+   ]
+  },
+  {
+   "name": "theater_down_camp",
+   "kind": "medium",
+   "pos": [
+    4288,
+    1024,
+    -128
+   ]
+  },
+  {
+   "name": "hq_01_camp",
+   "kind": "medium",
+   "pos": [
+    -4480,
+    2560,
+    264
+   ]
+  },
+  {
+   "name": "drug_store_camp",
+   "kind": "vault",
+   "pos": [
+    2208,
+    -960,
+    400
+   ]
+  },
+  {
+   "name": "nursery_downstairs_camp",
+   "kind": "medium",
+   "pos": [
+    4480,
+    -1920,
+    264
+   ]
+  },
+  {
+   "name": "chinatown_street_camp",
+   "kind": "strong",
+   "pos": [
+    3872,
+    -4000,
+    376
+   ]
+  },
+  {
+   "name": "slums_warehouse_camp",
+   "kind": "strong",
+   "pos": [
+    -3520,
+    -4384,
+    384
+   ]
+  },
+  {
+   "name": "hotel_01_camp",
+   "kind": "vault",
+   "pos": [
+    -2220,
+    1024,
+    392
+   ]
+  },
+  {
+   "name": "chinatown_fish_neutrals",
+   "kind": "medium",
+   "pos": [
+    1920,
+    -3488,
+    406
+   ]
+  },
+  {
+   "name": "slums_storage_camp",
+   "kind": "medium",
+   "pos": [
+    -4480,
+    -3840,
+    384
+   ]
+  },
+  {
+   "name": "park_library_roof_camp",
+   "kind": "medium",
+   "pos": [
+    5696,
+    -1728,
+    944
+   ]
+  },
+  {
+   "name": "hq_roof_camp",
+   "kind": "medium",
+   "pos": [
+    -5696,
+    1664,
+    936
+   ]
+  },
+  {
+   "name": "chinatown_bell_02_camp",
+   "kind": "strong",
+   "pos": [
+    3136,
+    -3888,
+    725
+   ]
+  },
+  {
+   "name": "sw_bodega_upstairs_camp",
+   "kind": "medium",
+   "pos": [
+    -5504,
+    -3680,
+    392
+   ]
+  },
+  {
+   "name": "ne_theater_upstairs_camp",
+   "kind": "medium",
+   "pos": [
+    5824,
+    3984,
+    384
+   ]
+  },
+  {
+   "name": "park_mansion_roof_camp",
+   "kind": "medium",
+   "pos": [
+    6304,
+    2208,
+    1000
+   ]
+  },
+  {
+   "name": "slums_roof_camp",
+   "kind": "medium",
+   "pos": [
+    -5824,
+    -2400,
+    1088
+   ]
+  },
+  {
+   "name": "nw_utility_south_neutrals",
+   "kind": "weak",
+   "pos": [
+    -1297,
+    928,
+    384
+   ]
+  },
+  {
+   "name": "se_utility_neutrals",
+   "kind": "weak",
+   "pos": [
+    1408,
+    -992,
+    384
+   ]
+  },
+  {
+   "name": "theater_stage_02_camp",
+   "kind": "medium",
+   "pos": [
+    3776,
+    1856,
+    256
+   ]
+  },
+  {
+   "name": "chinatown_alley_camp",
+   "kind": "strong",
+   "pos": [
+    2392,
+    -2792,
+    376
+   ]
+  },
+  {
+   "name": "slums_alley_camp",
+   "kind": "medium",
+   "pos": [
+    -4000,
+    -1696,
+    248
+   ]
+  },
+  {
+   "name": "park_library_vault",
+   "kind": "vault",
+   "pos": [
+    5792,
+    -1248,
+    264
+   ]
+  },
+  {
+   "name": "york_radio_vault",
+   "kind": "vault",
+   "pos": [
+    -5728,
+    1216,
+    256
+   ]
+  },
+  {
+   "name": "dock_authority_vault",
+   "kind": "vault",
+   "pos": [
+    -5920,
+    -1184,
+    264
+   ]
+  },
+  {
+   "name": "park_club_vault",
+   "kind": "vault",
+   "pos": [
+    5912,
+    1348,
+    264
+   ]
+  },
+  {
+   "name": "dept_store_camp",
+   "kind": "medium",
+   "pos": [
+    -1920,
+    -864,
+    256
+   ]
+  },
+  {
+   "name": "oracle_camp",
+   "kind": "medium",
+   "pos": [
+    1952,
+    832,
+    256
+   ]
+  },
+  {
+   "name": "nw_bank_camp",
+   "kind": "medium",
+   "pos": [
+    -8624,
+    4264,
+    648
+   ]
+  },
+  {
+   "name": "sw_asylum_camp",
+   "kind": "medium",
+   "pos": [
+    8000,
+    -4736,
+    376
+   ]
+  },
+  {
+   "name": "plaza_rink_02_camp",
+   "kind": "medium",
+   "pos": [
+    -2432,
+    2560,
+    -44
+   ]
+  },
+  {
+   "name": "plaza_corner_camp",
+   "kind": "strong",
+   "pos": [
+    -3808,
+    4024,
+    384
+   ]
+  },
+  {
+   "name": "plaza_rink_03_camp",
+   "kind": "strong",
+   "pos": [
+    -832,
+    3904,
+    384
+   ]
+  },
+  {
+   "name": "plaza_rink_01_camp",
+   "kind": "strong",
+   "pos": [
+    -2976,
+    2560,
+    -44
+   ]
+  },
+  {
+   "name": "theater_lobby_camp",
+   "kind": "medium",
+   "pos": [
+    3808,
+    3704,
+    448
+   ]
+  },
+  {
+   "name": "theater_upstairs_01_camp",
+   "kind": "medium",
+   "pos": [
+    3328,
+    3712,
+    944
+   ]
+  },
+  {
+   "name": "plaza_pit_vault1",
+   "kind": "vault",
+   "pos": [
+    -2176,
+    3040,
+    -32
+   ]
+  },
+  {
+   "name": "plaza_pit_vault2",
+   "kind": "vault",
+   "pos": [
+    -2176,
+    2080,
+    -32
+   ]
+  }
+ ],
+ "timers": {
+  "_source": "spawn / respawn in seconds as specified for the late-2026 City Never Sleeps patch (not observable from stored replay tables)",
+  "small_haunts": {
+   "first_spawn_s": 120,
+   "respawn_s": 85
+  },
+  "tough_crates": {
+   "first_spawn_s": 180,
+   "respawn_s": 180
+  },
+  "buff_containers": {
+   "first_spawn_s": 180,
+   "respawn_s": 180
+  },
+  "medium_haunts": {
+   "first_spawn_s": 300,
+   "respawn_s": 290
+  },
+  "bridge_buffs": {
+   "first_spawn_s": 300,
+   "respawn_s": 300
+  },
+  "large_haunts": {
+   "first_spawn_s": 480,
+   "respawn_s": 335
+  },
+  "sinners_sacrifice": {
+   "first_spawn_s": 480,
+   "respawn_s": 300
+  },
+  "soul_urn": {
+   "first_spawn_s": 600,
+   "respawn_s": 300
+  },
+  "unstable_rift": {
+   "first_spawn_s": [
+    600,
+    720
+   ],
+   "respawn_s": [
+    360,
+    480
+   ]
+  }
+ },
+ "mechanics": {
+  "_source": "patch spec",
+  "slots_base": 9,
+  "flex_slots": 3,
+  "flex_unlock": "1 per destroyed enemy Walker",
+  "max_active_items": 4,
+  "rift_trailing_team_resist_max": 0.4,
+  "trooper_soul_share": {
+   "1": 1.0,
+   "2": 0.54,
+   "3": 0.36
+  }
+ },
+ "lane_paths": [
+  {
+   "lane": "broadway",
+   "points": [
+    [
+     -1280,
+     -10774
+    ],
+    [
+     -1280,
+     -10195
+    ],
+    [
+     -1280,
+     -9616
+    ],
+    [
+     -1280,
+     -8927
+    ],
+    [
+     -1280,
+     -8328
+    ],
+    [
+     -1280,
+     -7728
+    ],
+    [
+     -1280,
+     -7280
+    ],
+    [
+     -1280,
+     -6832
+    ],
+    [
+     -1280,
+     -6128
+    ],
+    [
+     -1280,
+     -5664
+    ],
+    [
+     -1280,
+     -5250
+    ],
+    [
+     -1280,
+     -4835
+    ],
+    [
+     -1280,
+     -4352
+    ],
+    [
+     -1264,
+     -3880
+    ],
+    [
+     -1184,
+     -3448
+    ],
+    [
+     -976,
+     -3152
+    ],
+    [
+     -544,
+     -2872
+    ],
+    [
+     0,
+     -2560
+    ],
+    [
+     64,
+     -2128
+    ],
+    [
+     128,
+     -1696
+    ],
+    [
+     128,
+     -1216
+    ],
+    [
+     128,
+     -736
+    ],
+    [
+     64,
+     -384
+    ],
+    [
+     0,
+     0
+    ],
+    [
+     -64,
+     384
+    ],
+    [
+     -128,
+     736
+    ],
+    [
+     -128,
+     1216
+    ],
+    [
+     -128,
+     1696
+    ],
+    [
+     -64,
+     2128
+    ],
+    [
+     0,
+     2560
+    ],
+    [
+     544,
+     2872
+    ],
+    [
+     976,
+     3152
+    ],
+    [
+     1200,
+     3440
+    ],
+    [
+     1272,
+     3856
+    ],
+    [
+     1280,
+     4352
+    ],
+    [
+     1280,
+     4832
+    ],
+    [
+     1280,
+     5376
+    ],
+    [
+     1280,
+     5920
+    ],
+    [
+     1280,
+     6376
+    ],
+    [
+     1280,
+     6832
+    ],
+    [
+     1267,
+     7370
+    ],
+    [
+     1254,
+     7907
+    ],
+    [
+     1267,
+     8338
+    ],
+    [
+     1280,
+     8768
+    ],
+    [
+     1280,
+     9192
+    ],
+    [
+     1280,
+     9616
+    ],
+    [
+     1280,
+     10085
+    ],
+    [
+     1280,
+     10554
+    ],
+    [
+     1280,
+     10784
+    ]
+   ]
+  },
+  {
+   "lane": "greenwich",
+   "points": [
+    [
+     -1088,
+     -10790
+    ],
+    [
+     -984,
+     -10203
+    ],
+    [
+     -880,
+     -9616
+    ],
+    [
+     -800,
+     -9088
+    ],
+    [
+     -816,
+     -8320
+    ],
+    [
+     -800,
+     -7904
+    ],
+    [
+     -784,
+     -7488
+    ],
+    [
+     -427,
+     -7189
+    ],
+    [
+     -69,
+     -6891
+    ],
+    [
+     288,
+     -6592
+    ],
+    [
+     757,
+     -6512
+    ],
+    [
+     1227,
+     -6432
+    ],
+    [
+     1696,
+     -6352
+    ],
+    [
+     2315,
+     -6272
+    ],
+    [
+     2699,
+     -6144
+    ],
+    [
+     3082,
+     -6016
+    ],
+    [
+     3414,
+     -5718
+    ],
+    [
+     3746,
+     -5419
+    ],
+    [
+     4078,
+     -5120
+    ],
+    [
+     4752,
+     -5104
+    ],
+    [
+     5131,
+     -5106
+    ],
+    [
+     5392,
+     -4992
+    ],
+    [
+     5610,
+     -4608
+    ],
+    [
+     5696,
+     -3968
+    ],
+    [
+     6048,
+     -3744
+    ],
+    [
+     6400,
+     -3520
+    ],
+    [
+     6539,
+     -3116
+    ],
+    [
+     6868,
+     -2838
+    ],
+    [
+     7197,
+     -2560
+    ],
+    [
+     7179,
+     -1920
+    ],
+    [
+     7289,
+     -1152
+    ],
+    [
+     7448,
+     -388
+    ],
+    [
+     7627,
+     0
+    ],
+    [
+     7805,
+     388
+    ],
+    [
+     7879,
+     834
+    ],
+    [
+     7953,
+     1280
+    ],
+    [
+     8192,
+     1870
+    ],
+    [
+     8224,
+     2208
+    ],
+    [
+     8167,
+     2448
+    ],
+    [
+     7552,
+     2816
+    ],
+    [
+     7216,
+     2984
+    ],
+    [
+     6912,
+     3200
+    ],
+    [
+     6769,
+     3712
+    ],
+    [
+     6848,
+     4352
+    ],
+    [
+     6464,
+     4800
+    ],
+    [
+     5888,
+     5184
+    ],
+    [
+     5320,
+     5582
+    ],
+    [
+     4929,
+     5888
+    ],
+    [
+     4416,
+     6208
+    ],
+    [
+     4027,
+     6452
+    ],
+    [
+     3629,
+     6530
+    ],
+    [
+     3232,
+     6608
+    ],
+    [
+     2592,
+     6848
+    ],
+    [
+     2184,
+     7168
+    ],
+    [
+     1776,
+     7488
+    ],
+    [
+     1728,
+     8128
+    ],
+    [
+     1704,
+     8608
+    ],
+    [
+     1680,
+     9088
+    ],
+    [
+     1600,
+     9616
+    ],
+    [
+     1539,
+     10059
+    ],
+    [
+     1478,
+     10502
+    ],
+    [
+     1334,
+     10800
+    ]
+   ]
+  },
+  {
+   "lane": "york",
+   "points": [
+    [
+     1218,
+     10784
+    ],
+    [
+     1072,
+     10502
+    ],
+    [
+     1016,
+     10059
+    ],
+    [
+     960,
+     9616
+    ],
+    [
+     880,
+     9088
+    ],
+    [
+     816,
+     8320
+    ],
+    [
+     800,
+     7904
+    ],
+    [
+     784,
+     7488
+    ],
+    [
+     352,
+     7189
+    ],
+    [
+     -80,
+     6891
+    ],
+    [
+     -512,
+     6592
+    ],
+    [
+     -1104,
+     6539
+    ],
+    [
+     -1696,
+     6487
+    ],
+    [
+     -2322,
+     6541
+    ],
+    [
+     -2759,
+     6486
+    ],
+    [
+     -3196,
+     6432
+    ],
+    [
+     -3548,
+     6191
+    ],
+    [
+     -3900,
+     5951
+    ],
+    [
+     -4251,
+     5711
+    ],
+    [
+     -4752,
+     5403
+    ],
+    [
+     -5120,
+     5234
+    ],
+    [
+     -5528,
+     4984
+    ],
+    [
+     -5680,
+     4608
+    ],
+    [
+     -5779,
+     3968
+    ],
+    [
+     -6144,
+     3520
+    ],
+    [
+     -6464,
+     3052
+    ],
+    [
+     -6994,
+     2560
+    ],
+    [
+     -7168,
+     1920
+    ],
+    [
+     -7278,
+     1152
+    ],
+    [
+     -7437,
+     387
+    ],
+    [
+     -7616,
+     0
+    ],
+    [
+     -7794,
+     -389
+    ],
+    [
+     -7868,
+     -834
+    ],
+    [
+     -7942,
+     -1280
+    ],
+    [
+     -8181,
+     -1870
+    ],
+    [
+     -8224,
+     -2208
+    ],
+    [
+     -8156,
+     -2448
+    ],
+    [
+     -7552,
+     -2816
+    ],
+    [
+     -7216,
+     -2984
+    ],
+    [
+     -6912,
+     -3200
+    ],
+    [
+     -6784,
+     -3712
+    ],
+    [
+     -6528,
+     -4352
+    ],
+    [
+     -6144,
+     -4864
+    ],
+    [
+     -5440,
+     -5184
+    ],
+    [
+     -4992,
+     -5376
+    ],
+    [
+     -4672,
+     -5696
+    ],
+    [
+     -4352,
+     -5888
+    ],
+    [
+     -3840,
+     -6398
+    ],
+    [
+     -3232,
+     -6608
+    ],
+    [
+     -2592,
+     -6848
+    ],
+    [
+     -2184,
+     -7168
+    ],
+    [
+     -1776,
+     -7488
+    ],
+    [
+     -1760,
+     -7904
+    ],
+    [
+     -1744,
+     -8320
+    ],
+    [
+     -1760,
+     -9088
+    ],
+    [
+     -1680,
+     -9616
+    ],
+    [
+     -1576,
+     -10203
+    ],
+    [
+     -1472,
+     -10790
+    ]
+   ]
+  }
+ ],
+ "lane_corridor_m": 25
+}

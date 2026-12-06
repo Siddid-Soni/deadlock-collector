@@ -15,6 +15,11 @@ Wins and losses are treated identically.
 harness subagents write results/<batch>.json; ``ingest`` validates against the packet (enemy ids, vocab,
 probabilities) and upserts data/analysis/buy_attributions.parquet keyed by (match_id, account_id, item_id,
 buy_time_s). Re-exports skip keys already ingested, so the loop is incremental and idempotent.
+
+Packets exported after the shop-context upgrade also carry a SHOP CONTEXT line (W/V/S category spend before → after
+the buy, whether it crosses the 4,800 investment spike, actives after the buy) and an ALLY COUNTERS line (reactive /
+team-redundant counters teammates already completed). Agents may set `investment_spike_filler` = true when a cheap
+buy's only evident purpose is reaching 4,800 in its category; records ingested before this have it null.
 """
 from __future__ import annotations
 
@@ -26,7 +31,9 @@ import polars as pl
 
 from . import config as C
 from . import damage as D
+from . import gamedata as G
 from . import io
+from . import items_state as IS
 from . import taxonomy as T
 
 OUT = C.ANALYSIS / "buy_attributions.parquet"
@@ -40,6 +47,8 @@ OUTPUT_SCHEMA = {
                  "probability": "float 0..1 (targets sum <= 1; leave mass unassigned if unsure)",
                  "threat_bucket": "one of COUNTER_BUCKETS", "evidence": "<= 160 chars citing packet facts"}],
     "delayed_core_item_guess": "str item name from the packet's CORE NOT YET BOUGHT line, or null",
+    "investment_spike_filler": "bool: true only if SHOP CONTEXT says crosses_4800_spike YES, the item is T1/T2 and the "
+                               "packet shows no enemy-specific reason for it (then targets may be empty)",
     "playstyle_shift_note": "<= 200 chars, or empty string",
 }
 
@@ -53,7 +62,11 @@ INSTRUCTIONS = (
     "short evidence quoting packet numbers (damage taken, deaths, enemy items, threat scores). "
     "delayed_core_item_guess = the hero-typical core item this buy most likely pushed back (pick from the CORE NOT "
     "YET BOUGHT line) or null. playstyle_shift_note = one short clause if the packet implies a change of plan (e.g. "
-    "went defensive vs dive), else \"\". Write ONLY a JSON array (one object per packet, same order) to RESULT_PATH "
+    "went defensive vs dive), else \"\". SHOP CONTEXT: when a cheap (T1/T2) buy pushes its category from below "
+    "4,800 to 4,800+ (crosses_4800_spike YES) and nothing else in the packet ties it to a specific enemy, it is an "
+    "investment-spike filler: set investment_spike_filler true and do NOT invent an enemy-counter justification "
+    "(empty targets or low probability). If ALLY COUNTERS shows a teammate already owns the same counter family, say "
+    "so in evidence and lower the probability. Write ONLY a JSON array (one object per packet, same order) to RESULT_PATH "
     "with the Write tool. No prose in the file.")
 
 
@@ -159,6 +172,12 @@ class PacketBuilder:
         self.enc = pl.read_parquet(p) if p.exists() else None
         self.state = io.stage2("state_1hz")
         self.eqs = pl.read_parquet(C.ANALYSIS / "player_eqs.parquet")
+        sp = IS.load()
+        self.spend = {}
+        if sp is not None:
+            for r in sp.filter(pl.col("source") == "stage1").iter_rows(named=True):
+                self.spend[(r["match_id"], r["account_id"], r["item_id"], int(r["t_sec"]))] = r
+        self.jump = G.spike_jump()
 
     def _owned(self, mid: int, acct: int, t: float) -> list[int]:
         b = self.buys.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct) & (pl.col("t_buy") <= t)
@@ -190,6 +209,16 @@ class PacketBuilder:
             f"[{int(t)} s] | trigger {row['trigger_type']} | counters {it['counter_buckets']} | "
             f"{it['execution_tax']} | {it['mechanics_summary'][:80]}",
         ]
+        sc = self.spend.get((mid, acct, item, int(t)))
+        spike = bool(sc and sc["crosses_4800_spike"])
+        if sc:
+            sl = sc["slot"]
+            j = (f" ({sl} bonus {self.jump[sl][0]:g}%→{self.jump[sl][1]:g}%)" if spike and sl in self.jump else "")
+            lines.append(f"SHOP CONTEXT: W/V/S spend {sc['weapon_before']}/{sc['vitality_before']}/{sc['spirit_before']}"
+                         f" → {sc['weapon_after']}/{sc['vitality_after']}/{sc['spirit_after']} | crosses_4800_spike "
+                         f"{'YES' if spike else 'no'}{j} | {sl} {sc['category_spend_before']}→"
+                         f"{sc['category_spend_after']} | actives after buy {sc['actives_after_buy']}/4 | slots "
+                         f"{sc['occupied_slots']}")
         pr, mt = row.get("pick_rate"), row.get("med_t")
         lines.append(f"HERO NORM: {(pr or 0) * 100:.0f}% of {self.names.get(hero)} players buy it"
                      + (f", median {_mmss(mt)} ({(t - mt) / 60:+.1f} min vs this buy)" if mt is not None else ""))
@@ -212,6 +241,19 @@ class PacketBuilder:
             own = sorted(self._owned(mid, r["account_id"], t), key=lambda i: -self.cost.get(i, 0))[:2 if row.get("has_telemetry") else 3]
             names = ", ".join(self.tax[i]["name"] for i in own if i in self.tax)
             lines.append(f" - {eh} | {self.names.get(eh, eh)} | {ts} ({src}) | {names or '-'}")
+        # teammates' completed counters (reactive or team-redundant families) at the buy
+        ally_own = []
+        for r in ms.filter((pl.col("team") == team) & (pl.col("account_id") != acct)).iter_rows(named=True):
+            for i in self._owned(mid, r["account_id"], t):
+                tx = self.tax.get(i)
+                if tx and (tx.get("team_redundancy") or (tx["is_reactive_counter"] and "sustain_heal" in tx["counter_buckets"])):
+                    ally_own.append({"hero": self.names.get(r["hero_id"], r["hero_id"]), "item": tx["name"],
+                                     "family": tx.get("team_redundancy") or "reactive",
+                                     "same_family_as_buy": bool(set(tx["counter_buckets"]) & set(it["counter_buckets"])
+                                                                - {"core_scaling_non_counter"})})
+        lines.append("ALLY COUNTERS OWNED: " + ("; ".join(
+            f"{a['hero']}: {a['item']} ({a['family']}{', same family' if a['same_family_as_buy'] else ''})"
+            for a in ally_own) or "-"))
         # telemetry: damage taken + deaths before the buy
         if row.get("has_telemetry") and self.combat.height:
             cb = self.combat.filter((pl.col("match_id") == mid) & (pl.col("victim_id") == acct)
@@ -260,9 +302,11 @@ class PacketBuilder:
         lines.append("NEXT 3 BUYS: " + (", ".join(f"{self.tax[i]['name']} {_mmss(tt)}" for i, tt in
                                                    later.select("item_id", "t_buy").head(3).iter_rows() if i in self.tax) or "-"))
         text = "\n".join(lines)
+        trig = row["trigger_type"] + ("+crosses_4800" if spike else "")
         return {"match_id": mid, "account_id": acct, "item_id": item, "item_name": it["name"],
                 "buy_time_s": int(t), "is_unusual_for_hero": bool(row["is_unusual_for_hero"]),
-                "trigger_type": row["trigger_type"], "enemy_hero_ids": enemy_ids, "packet": text}
+                "trigger_type": trig, "enemy_hero_ids": enemy_ids, "crosses_4800_spike": spike,
+                "ally_counters_already_owned": ally_own, "packet": text}
 
 
 def _done_keys() -> set[tuple]:
@@ -382,8 +426,12 @@ def _validate(r: dict, pk: dict, names: dict[int, str]) -> tuple[dict | None, st
         if tot > 1.05:
             return None, f"probabilities sum {tot:.2f}"
         dc = r.get("delayed_core_item_guess")
+        sf = r.get("investment_spike_filler")
         rec |= {"targets": targets, "delayed_core_item_guess": dc if isinstance(dc, str) and dc.strip() else None,
-                "playstyle_shift_note": str(r.get("playstyle_shift_note") or "")[:240]}
+                "playstyle_shift_note": str(r.get("playstyle_shift_note") or "")[:240],
+                # only packets that carried SHOP CONTEXT can claim it; older records stay null
+                "investment_spike_filler": (bool(sf) if isinstance(sf, bool) else None) if "crosses_4800_spike" in pk
+                else None}
         return rec, warn
     except (TypeError, ValueError, AttributeError) as e:
         return None, f"type error {e}"
@@ -429,7 +477,8 @@ def ingest(log=print) -> dict:
               "buy_time_s": pl.UInt32, "is_unusual_for_hero": pl.Boolean, "trigger_type": pl.String,
               "targets": pl.List(pl.Struct({"hero_id": pl.UInt8, "hero_name": pl.String, "probability": pl.Float64,
                                             "threat_bucket": pl.String, "evidence": pl.String})),
-              "delayed_core_item_guess": pl.String, "playstyle_shift_note": pl.String, "model": pl.String,
+              "delayed_core_item_guess": pl.String, "playstyle_shift_note": pl.String,
+              "investment_spike_filler": pl.Boolean, "model": pl.String,
               "job": pl.String, "packet_tokens": pl.UInt32}
     new = pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
     new = new.with_columns(ingested_at=pl.lit(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))

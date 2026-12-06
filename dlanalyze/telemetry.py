@@ -13,14 +13,19 @@ import polars as pl
 from . import config as C
 from . import io
 from . import damage as D
+from . import gamedata as G
 from . import taxonomy as T
 
 OUT = {"threat": C.ANALYSIS / "enemy_threat_profiles.parquet",
        "playstyle": C.ANALYSIS / "_playstyle_raw.parquet",
        "encounters": C.ANALYSIS / "encounters.parquet",
        "raw_threat": C.ANALYSIS / "_threat_raw.parquet"}
-TELEMETRY_VERSION = 3   # v2: combat-context mobility without ziplines; dmg_type 7 remapped
+TELEMETRY_VERSION = 4   # v2: combat-context mobility without ziplines; dmg_type 7 remapped
                         # v3: encounters gain enemy_engaged / fight_occurred / initiator (unbiased engage + trade)
+                        # v4: encounters gain fight_zone + midpoint, team_nw_diff, Boon / ult-unlock fields and
+                        #     enemy key-cooldown (ultimate / CC) casts in the prior 30 s
+KEY_CD_WINDOW_S = 30.0     # enemy key ability cast within this many seconds before the window opened
+KEY_CAST_GAP_S = 3.0       # a new cast = first damage event of that (attacker, ability) after ≥ 3 s silence
 ENC_VISIBLE_MAX_M = 60     # an enemy shown on the minimap only opens an encounter inside sniper range
 ENC_GAP_S = 3              # a pair's window re-opens after ≥ 3 s with the condition false
 FIGHT_GAP_S = 6.0
@@ -195,6 +200,48 @@ def _inventory_intervals(ie: pl.DataFrame) -> pl.DataFrame:
     return j.with_columns(t_out=pl.col("t_out").fill_null(1e9))
 
 
+def key_casts(cb: pl.DataFrame, st: pl.DataFrame) -> pl.DataFrame:
+    """(account_id, ability_id, t_cast) of every key-ability cast (ultimate / verified CC, gamedata.key_abilities):
+    the first damage event of that (attacker, ability) after ≥ KEY_CAST_GAP_S of silence, any victim. Abilities
+    that never deal damage are invisible here."""
+    keys = G.key_abilities()
+    hero = dict(zip(st["account_id"].to_list(), st["hero_id"].to_list()))
+    pairs = [(a, ab) for a, h in hero.items() for ab in keys.get(h, {})]
+    if not pairs or not cb.height:
+        return pl.DataFrame(schema={"account_id": pl.UInt32, "ability_id": pl.UInt32, "t_cast": pl.Float64})
+    want = pl.DataFrame(pairs, schema={"account_id": pl.UInt32, "ability_id": pl.UInt32}, orient="row")
+    d = (cb.filter(~pl.col("is_kill") & pl.col("ability_id").is_not_null())
+         .select(account_id=pl.col("attacker_id").cast(pl.UInt32), ability_id=pl.col("ability_id").cast(pl.UInt32),
+                 t_cast=pl.col("t_sec").cast(pl.Float64))
+         .join(want, on=["account_id", "ability_id"], how="semi").sort("t_cast"))
+    d = d.with_columns(new=pl.col("t_cast").diff().over("account_id", "ability_id").fill_null(1e9) >= KEY_CAST_GAP_S)
+    return d.filter("new").drop("new")
+
+
+def _enemy_key_casts(enc: pl.DataFrame, cb: pl.DataFrame, st: pl.DataFrame) -> pl.DataFrame:
+    """Per window: B's key casts in (t − 30 s, t): most recent ability + seconds since, and every distinct key
+    ability B spent in that span (enemy_key_ids_30s / enemy_key_secs_30s, aligned)."""
+    casts = key_casts(cb, st)
+    k3 = ["t", "account_id", "account_id_b"]
+    empty = pl.DataFrame(schema={"t": pl.Int32, "account_id": pl.UInt32, "account_id_b": pl.UInt32,
+                                 "enemy_last_key_ability_id": pl.UInt32, "secs_since_enemy_key_cd": pl.Float32,
+                                 "enemy_key_ids_30s": pl.List(pl.UInt32), "enemy_key_secs_30s": pl.List(pl.Float32)})
+    if not casts.height:
+        return empty
+    j = (enc.select(*k3).with_columns(pl.col("account_id_b").cast(pl.UInt32))
+         .join(casts.rename({"account_id": "account_id_b"}), on="account_id_b")
+         .filter((pl.col("t_cast") < pl.col("t")) & (pl.col("t_cast") >= pl.col("t") - KEY_CD_WINDOW_S))
+         .with_columns(secs=(pl.col("t") - pl.col("t_cast")).cast(pl.Float32)))
+    if not j.height:
+        return empty
+    per = j.group_by(*k3, "ability_id").agg(secs=pl.col("secs").min()).sort("secs")
+    out = per.group_by(k3, maintain_order=True).agg(
+        enemy_last_key_ability_id=pl.col("ability_id").first(), secs_since_enemy_key_cd=pl.col("secs").first(),
+        enemy_key_ids_30s=pl.col("ability_id"), enemy_key_secs_30s=pl.col("secs"))
+    return out.with_columns(pl.col("t").cast(pl.Int32), pl.col("account_id").cast(pl.UInt32),
+                            pl.col("account_id_b").cast(pl.UInt32))
+
+
 def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: pl.DataFrame
                              ) -> tuple[pl.DataFrame, pl.DataFrame]:
     dmg = cb.filter(~pl.col("is_kill") & pl.col("attacker_id").is_not_null() & (pl.col("dmg") > 0))
@@ -266,9 +313,25 @@ def playstyle_and_encounters(mid: int, st: pl.DataFrame, cb: pl.DataFrame, ie: p
     pr = pr.with_columns(start=(pl.col("t").diff().over("account_id", "account_id_b").fill_null(999) > ENC_GAP_S))
     enc = pr.filter(pl.col("start")).select(
         "t", "account_id", "hero_id", "team", "account_id_b", "hero_id_b", "dist", "hp", "hp_b",
-        soul_diff=pl.col("nw").cast(pl.Int64) - pl.col("nw_b").cast(pl.Int64))
+        soul_diff=pl.col("nw").cast(pl.Int64) - pl.col("nw_b").cast(pl.Int64),
+        nw_a=pl.col("nw").cast(pl.Int32), nw_b=pl.col("nw_b").cast(pl.Int32),
+        mx=((pl.col("x") + pl.col("x_b")) / 2).round(0), my=((pl.col("y") + pl.col("y_b")) / 2).round(0),
+        mz=((pl.col("z") + pl.col("z_b")) / 2).round(0))
     if enc.is_empty():
         return ps, pl.DataFrame()
+    # zone of the window's midpoint from A's side; team net-worth lead (A's team − B's team, all 6 incl. dead)
+    tnw = pos.group_by("t", "team").agg(tnw=pl.col("nw").cast(pl.Int64).sum())
+    enc = (enc.join(tnw, on=["t", "team"], how="left")
+           .join(tnw.rename({"team": "team_x", "tnw": "tnw_e"}), on="t", how="left")
+           .filter(pl.col("team_x") != pl.col("team")).drop("team_x")
+           .with_columns(team_nw_diff=(pl.col("tnw") - pl.col("tnw_e")).cast(pl.Int32)).drop("tnw", "tnw_e"))
+    enc = enc.with_columns(fight_zone=G.zone_expr("mx", "my", "mz", "team", "t"),
+                           pro_boon=G.boon_expr("nw_a"), enemy_boon=G.boon_expr("nw_b"))
+    enc = enc.with_columns(boon_diff=pl.col("pro_boon") - pl.col("enemy_boon"),
+                           pro_ult_unlocked=pl.col("nw_a") >= G.ULT_SOULS,
+                           enemy_ult_unlocked=pl.col("nw_b") >= G.ULT_SOULS)
+    enc = enc.join(_enemy_key_casts(enc, cb, st), on=["t", "account_id", "account_id_b"], how="left").with_columns(
+        enemy_key_cd_used_30s=pl.col("enemy_last_key_ability_id").is_not_null())
     # numbers within 30 m of A
     cnt = (enc.select("t", "account_id", "account_id_b", "team").join(
         alive.select("t", "team", xo="x", yo="y", zo="z"), on="t", suffix="_o")

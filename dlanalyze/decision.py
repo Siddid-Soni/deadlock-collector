@@ -14,10 +14,27 @@ import numpy as np
 import polars as pl
 
 from . import config as C
+from . import farming as F
+from . import gamedata as G
 from . import io
+from . import items_state as IS
 from . import taxonomy as T
 
 STATE_ORDER = {"behind": 0, "even": 1, "ahead": 2}
+# Section 5 zone scopes (encounter midpoint, data/map_assets). no_walker_rift = the open-map bias check scope.
+ZONE_SETS = {"open_map": ("open_map",), "objective": G.OBJECTIVE_ZONES,
+             "no_walker_rift": ("open_map", "midboss", "base_patron")}
+SPIKE_WINDOW_MIN = 2.0          # counters bought ≤ primary 4.8k minute + 2 m are judged against the spike
+ACTIVE_CAP = 4
+BASE_SLOTS = 9
+ALLY_COMMON_PICK = 0.35         # an ally hero "commonly builds" an item at ≥ 35% of its Eternus games
+ULT_SPLIT_MAX_T = 600           # pre-3.2k vs post-Boon-7 split looks at encounters before 10:00
+ULT_FLIP_MIN_N = 8
+CD_WAIT_MIN_N = 10              # winning pro-initiated engages needed for a cooldown-wait rule
+CD_WAIT_MIN_LIFT = 1.5
+CD_WAIT_MIN_Z = 2.0
+CD_WAIT_MIN_WR_GAIN = 0.05      # … and engages after the cast must WIN more often than the other engages (fights
+                                # cluster around enemy casts, so exposure alone over-credits any active ability)
 
 
 @dataclass
@@ -30,6 +47,10 @@ class Query:
     noob_mode: bool = True
     k: int = 20
     min_matches: int = C.MIN_MATCHES_DEFAULT
+    allies: list[int] = field(default_factory=list)
+    ally_items: dict[int, list[int]] = field(default_factory=dict)
+    zone: str = "all"                 # all | open_map | objective  (Section 5 [S2] encounters)
+    pos: str | None = None            # core | utility | "1".."6"     (farm-priority rank at 15 m)
 
 
 def _vec(d: dict) -> np.ndarray:
@@ -67,6 +88,10 @@ class Engine:
         self.play = pl.read_parquet(p) if p.exists() else None
         p = C.ANALYSIS / "buy_attributions.parquet"
         self.attr = pl.read_parquet(p) if p.exists() else None
+        self.spend = IS.load()
+        self.spikes = IS.load_spikes()
+        self.meta = G.item_meta()
+        self._core: list[dict] = []
 
     def hname(self, h) -> str:
         return self.names.get(int(h), str(h))
@@ -116,9 +141,9 @@ class Engine:
         return {k: sum(v) / len(q.fed) for k, v in score.items()}
 
     def neighbourhood(self, q: Query) -> tuple[pl.DataFrame, dict]:
-        rows = self.eqs.filter((pl.col("hero_id") == q.hero) & pl.col("pool_tier").is_not_null())
+        rows = self._pos_filter(self.eqs.filter((pl.col("hero_id") == q.hero) & pl.col("pool_tier").is_not_null()), q)
         if rows.is_empty():
-            raise SystemExit(f"no pool rows for hero {self.hname(q.hero)}")
+            raise SystemExit(f"no pool rows for hero {self.hname(q.hero)}" + (f" at --pos {q.pos}" if q.pos else ""))
         qv = self._query_vec(q)
         rv = self._row_vecs(rows)
         fed = self._fed_owned(rows, q)
@@ -155,6 +180,14 @@ class Engine:
                 "nb_with_telemetry": int(nb["eqs_source"].eq("stage2").sum())}
         return nb, meta | {"_all": rows}
 
+    @staticmethod
+    def _pos_filter(rows: pl.DataFrame, q: Query) -> pl.DataFrame:
+        if not q.pos or "pos_bucket" not in rows.columns:
+            return rows
+        if q.pos in ("core", "utility"):
+            return rows.filter(pl.col("pos_bucket") == q.pos)
+        return rows.filter(pl.col("team_nw_rank_15m") == int(q.pos))
+
     # ── sections ─────────────────────────────────────────────────────────────────────────────────────────────
     def receipts(self, nb: pl.DataFrame, q: Query) -> list[dict]:
         fb = self.fb.join(nb.select("match_id", "account_id"), on=["match_id", "account_id"])
@@ -180,7 +213,7 @@ class Engine:
         return agg
 
     def counter_items(self, nb: pl.DataFrame, allrows: pl.DataFrame, q: Query) -> tuple[list[dict], list[dict]]:
-        base_rows = self.eqs.filter((pl.col("hero_id") == q.hero) & pl.col("pool_tier").is_not_null())
+        base_rows = self._pos_filter(self.eqs.filter((pl.col("hero_id") == q.hero) & pl.col("pool_tier").is_not_null()), q)
         base = self._pick_table(base_rows, None).select("item_id", base_pick="pick", base_t="t")
         nbt = self._pick_table(nb, "w").join(base, on="item_id", how="left").with_columns(
             lift=pl.col("pick") / pl.col("base_pick").fill_null(0).clip(lower_bound=0.02))
@@ -195,6 +228,7 @@ class Engine:
                          "delay_min": round((nm - bm) / 60, 1) if nm else None})
         delayed = sorted([c for c in core if c["delay_min"] is not None and c["delay_min"] >= 1.0],
                          key=lambda c: -c["delay_min"])
+        self._core = core
         # EQS gain of buying item X inside the neighbourhood (sim-weighted), fallback to whole hero pool
         fb_nb = self.fb.join(nb.select("match_id", "account_id"), on=["match_id", "account_id"])
         fb_all = self.fb.join(allrows.select("match_id", "account_id"), on=["match_id", "account_id"])
@@ -433,7 +467,7 @@ class Engine:
         return rows, rmeta
 
     # ── engage / avoid ───────────────────────────────────────────────────────────────────────────────────────
-    def s2_encounters(self, q: Query) -> pl.DataFrame | None:
+    def s2_encounters(self, q: Query, zone: str | None = None) -> pl.DataFrame | None:
         """ALL proximity encounter windows of the queried hero's high-EQS players (eqs ≥ GOOD_EQS), with numbers
         bucket. Eng% uses every window (walk-aways included); trade/WTE use every window where a fight occurred
         (pro- OR enemy-initiated), so ambushes and lost duels are not removed by first-hit selection.
@@ -443,8 +477,12 @@ class Engine:
         bucket = pl.lit(None, pl.String)
         for name, vals in reversed(list(C.S2_BUCKETS.items())):
             bucket = pl.when(pl.col("numbers").is_in(list(vals))).then(pl.lit(name)).otherwise(bucket)
-        return (self.enc.filter(pl.col("hero_id") == q.hero)
-                .join(self.eqs.select("match_id", "account_id", "eqs"), on=["match_id", "account_id"])
+        zone = zone or q.zone
+        e = self.enc.filter(pl.col("hero_id") == q.hero)
+        if "fight_zone" in e.columns and zone != "all":
+            e = e.filter(pl.col("fight_zone").is_in(list(ZONE_SETS[zone])))
+        eq = self._pos_filter(self.eqs, q).select("match_id", "account_id", "eqs")
+        return (e.join(eq, on=["match_id", "account_id"])
                 .filter(pl.col("eqs") >= C.GOOD_EQS)
                 .with_columns(bucket=bucket,
                               fight=pl.col("fight_occurred") & pl.col("trade_eff_10s").is_not_null(),
@@ -530,20 +568,24 @@ class Engine:
             return None if v is None else ("GREEN" if v >= 0.55 else "RED" if v <= 0.45 else "AMBER")
 
         e2 = self.s2_encounters(q)
-        base = {}
-        if e2 is not None and e2.height:
-            for bk in C.S2_BUCKETS:
-                x = e2.filter(pl.col("bucket") == bk)
-                if x.height >= C.S2_MIN_N and x["fight"].sum() >= C.S2_MIN_N:
-                    base[bk] = self._base(x)
-            base["s2_all"] = self._base(e2)
+        base = self._bucket_bases(e2)
+        # open-map bias check: the same verdicts on (a) open_map windows only and (b) everything except Walker / Rift
+        # windows, each against the hero's baseline in that same scope
+        scopes = {}
+        if e2 is not None and q.zone == "all" and "fight_zone" in e2.columns:
+            for sc in ("open_map", "no_walker_rift"):
+                es = self.s2_encounters(q, zone=sc)
+                scopes[sc] = (es, self._bucket_bases(es))
+        early = e2.filter(pl.col("t_sec") < ULT_SPLIT_MAX_T) if e2 is not None and e2.height else None
+        base_early = self._base(early) if early is not None and early.height and early["fight"].sum() > 1 else None
 
-        def s2_cell(x: pl.DataFrame, bk: str) -> dict | None:
+        def s2_cell(x: pl.DataFrame, bk: str, b: dict | None = None) -> dict | None:
+            b = base if b is None else b
             if not x.height:
                 return None
-            if bk not in base or x.height < C.S2_MIN_N:
+            if bk not in b or x.height < C.S2_MIN_N:
                 return {"n_win": x.height, "light": None, "source": C.SRC_S2}
-            return self._s2_judge(x, base[bk])
+            return self._s2_judge(x, b[bk])
 
         def suppressed(item, src, label, n_pre, n_post, why):
             return {"item": self.iname(item), "source": src, "n_pre": n_pre, "n_post": n_post, "reason": why,
@@ -599,21 +641,294 @@ class Engine:
                     f, sup = flip_or_suppress(item, C.SRC_S1, " by 15m", "EQS", no, has, C.FLIP_MIN_S1,
                                               lambda m, n: s1_color(m))
                     (row["flips"].append(f) if f else row["flips_suppressed"].append(sup))
+            if e2 is not None:
+                eh = e2.filter(pl.col("enemy_hero_id") == h)
+                row["zone_breakdown"], row["zone_flags"] = self._zone_breakdown(eh, h, row, scopes, s2_cell)
+                if base_early is not None and "enemy_ult_unlocked" in eh.columns:
+                    row["ult_split"], f, sup = self._ult_split(eh, base_early)
+                    if f:
+                        row["flips"].append(f)
+                    elif sup:
+                        row["flips_suppressed"].append(sup)
             has_s2 = any(row[bk] and row[bk].get("light") for bk in C.S2_BUCKETS)
             row["source"] = "S2 calibrated + S1 prior" if has_s2 else "S1 prior (S2 thin)"
             out.append(row)
         return out, base
 
+    def _bucket_bases(self, e2: pl.DataFrame | None) -> dict:
+        base = {}
+        if e2 is not None and e2.height:
+            for bk in C.S2_BUCKETS:
+                x = e2.filter(pl.col("bucket") == bk)
+                if x.height >= C.S2_MIN_N and x["fight"].sum() >= C.S2_MIN_N:
+                    base[bk] = self._base(x)
+            base["s2_all"] = self._base(e2)
+        return base
+
+    @staticmethod
+    def _verdict(c: dict | None) -> str | None:
+        return None if not c or c.get("light") is None else (c.get("leans") or c["light"])
+
+    def _zone_breakdown(self, eh: pl.DataFrame, h: int, row: dict, scopes: dict, s2_cell) -> tuple[dict, list[str]]:
+        """Per bucket: all-zone cell vs open_map-only and no-Walker/Rift cells (each vs its own scope baseline), plus
+        the zone mix of this matchup's windows. A flag is raised when excluding Walker / Rift windows changes the
+        verdict colour (counting a low-n lean as its leaning colour)."""
+        out, flags = {}, []
+        summ = lambda c: None if not c else {k: c.get(k) for k in ("light", "leans", "eng", "trade_eff", "n_win",
+                                                                     "n_fight", "confidence")}
+        if "fight_zone" in eh.columns and eh.height:
+            zc = eh["fight_zone"].value_counts()
+            out["zone_share"] = {z: round(n / eh.height, 3) for z, n in zc.iter_rows()}
+        for bk in C.S2_BUCKETS:
+            cell = {"all": summ(row.get(bk))}
+            for sc, (es, b) in scopes.items():
+                x = es.filter((pl.col("enemy_hero_id") == h) & (pl.col("bucket") == bk)) if es is not None else None
+                cell[sc] = summ(s2_cell(x, bk, b)) if x is not None else None
+            out[bk] = cell
+            va, vx = self._verdict(cell["all"]), self._verdict(cell.get("no_walker_rift"))
+            if va and vx and va != vx:
+                lab = {"GREEN": "ENGAGE", "AMBER": "CAREFUL", "RED": "AVOID"}
+                low = " (low n)" if "low" in ((cell["all"] or {}).get("confidence"),
+                                              (cell.get("no_walker_rift") or {}).get("confidence")) else ""
+                flags.append(f"{bk}: ⚠ walker-inflated (open-map {lab[vx]}){low}" if va == "GREEN"
+                             else f"{bk}: open-map {lab[vx]} (vs {lab[va]} with Walker/Rift fights){low}")
+        return out, flags
+
+    def _ult_split(self, eh: pl.DataFrame, base_early: dict) -> tuple[dict, dict | None, dict | None]:
+        """Encounters before 10:00 split by whether the enemy had reached 3,200 souls (Boon 7, ultimate unlocked)."""
+        x = eh.filter(pl.col("t_sec") < ULT_SPLIT_MAX_T)
+        info = {}
+        arrs = {}
+        for name, sub in (("pre_3200", x.filter(~pl.col("enemy_ult_unlocked"))),
+                          ("post_ult", x.filter(pl.col("enemy_ult_unlocked")))):
+            f = sub.filter(pl.col("fight"))
+            arrs[name] = f["trade_eff_10s"].to_numpy()
+            info[name] = {"n_win": sub.height, "eng": round(float(sub["engaged"].mean()), 3) if sub.height else None,
+                          "n_fight": f.height, "trade_eff": round(float(f["trade_eff_10s"].mean()), 3) if f.height else None}
+        n0, n1 = len(arrs["pre_3200"]), len(arrs["post_ult"])
+        lab = {"GREEN": "ENGAGE", "AMBER": "CAREFUL", "RED": "AVOID"}
+        if n0 < ULT_FLIP_MIN_N or n1 < ULT_FLIP_MIN_N:
+            return info, None, ({"source": C.SRC_S2, "kind": "ult_unlock", "n_pre": n0, "n_post": n1,
+                                 "text": f"pre-3.2k → post-ult: suppressed (n {n0}/{n1} < {ULT_FLIP_MIN_N} fights)"}
+                                if n0 + n1 else None)
+        m0, m1 = float(np.mean(arrs["pre_3200"])), float(np.mean(arrs["post_ult"]))
+        c0, c1 = self._trade_light(m0, n0, base_early), self._trade_light(m1, n1, base_early)
+        e0, e1 = info["pre_3200"]["eng"], info["post_ult"]["eng"]
+        desc = (f"trade {m0:.2f}→{m1:.2f}, Δ{m1 - m0:+.2f}, Eng {e0:.0%}→{e1:.0%}, n {n0}/{n1}, <10:00")
+        base = {"source": C.SRC_S2, "kind": "ult_unlock", "metric": "trade", "from": c0, "to": c1, "pre": round(m0, 2),
+                "post": round(m1, 2), "delta": round(m1 - m0, 2), "n_pre": n0, "n_post": n1}
+        if abs(m1 - m0) < C.FLIP_MIN_DELTA or c0 == c1:
+            why = f"|Δ| < {C.FLIP_MIN_DELTA}" if abs(m1 - m0) < C.FLIP_MIN_DELTA else f"stays {c0}"
+            return info, None, base | {"text": f"pre-3.2k → post-ult: suppressed ({desc}; {why})"}
+        return info, base | {"is_flip": True, "text": f"pre-3.2k {lab[c0]} → post-ult {lab[c1]} ({desc})"}, None
+
+    # ── cooldown-wait rules ──────────────────────────────────────────────────────────────────────────────────
+    def cooldown_wait(self, e2: pl.DataFrame | None, enemies: list[int], min_n: int = CD_WAIT_MIN_N) -> tuple[list, list]:
+        """Per (enemy, key ability): among the high-EQS pros' WINNING pro-initiated fights vs that enemy, the share
+        that started ≤ 30 s after the enemy spent the ability, vs the exposure rate (share of ALL proximity windows
+        vs that enemy with the ability spent in the prior 30 s). Ultimates only count windows where the enemy had
+        reached 3,200 souls. A rule needs ≥ min_n winning engages, lift ≥ CD_WAIT_MIN_LIFT, z ≥ CD_WAIT_MIN_Z and a
+        post-cast engage win rate ≥ CD_WAIT_MIN_WR_GAIN above the win rate of the other engages (control for fights
+        simply clustering around enemy casts)."""
+        rules, weak = [], []
+        if e2 is None or not e2.height or "enemy_key_ids_30s" not in e2.columns:
+            return rules, weak
+        keys = G.key_abilities()
+        for h in enemies:
+            eh = e2.filter(pl.col("enemy_hero_id") == h)
+            for ab, meta in keys.get(h, {}).items():
+                sc = eh.filter(pl.col("enemy_ult_unlocked")) if meta["kind"] == "ultimate" else eh
+                if not sc.height:
+                    continue
+                post = pl.col("enemy_key_ids_30s").list.contains(ab).fill_null(False)
+                sc = sc.with_columns(post=post)
+                expo = float(sc["post"].mean())
+                eng = sc.filter(pl.col("fight") & (pl.col("initiator") == "a"))
+                wins = eng.filter(pl.col("won"))
+                nw, k = wins.height, int(wins["post"].sum())
+                share = k / nw if nw else 0.0
+                se = math.sqrt(max(expo * (1 - expo), 1e-9) / max(nw, 1))
+                z, lift = (share - expo) / se, (share / expo if expo > 0 else None)
+                pw = wins.filter("post")
+                secs = (pw.select("enemy_key_ids_30s", "enemy_key_secs_30s").explode(["enemy_key_ids_30s", "enemy_key_secs_30s"])
+                        .filter(pl.col("enemy_key_ids_30s") == ab)["enemy_key_secs_30s"]) if pw.height else pl.Series([])
+                te = lambda d: round(float(d["trade_eff_10s"].mean()), 3) if d.height else None
+                ep, eo = eng.filter("post"), eng.filter(~pl.col("post"))
+                wr_p = float(ep["won"].mean()) if ep.height else None
+                wr_o = float(eo["won"].mean()) if eo.height else None
+                r = {"enemy": self.hname(h), "enemy_hero_id": h, "ability": meta.get("name") or io.item_name(ab),
+                     "ability_id": ab, "kind": meta["kind"], "winning_engages": nw, "post_cast": k,
+                     "share_post_cast": round(share, 3), "exposure": round(expo, 3),
+                     "lift": round(lift, 2) if lift else None, "z": round(z, 2),
+                     "median_secs_post_cast": round(float(secs.median()), 1) if secs.len() else None,
+                     "trade_post_cast_engages": te(ep), "trade_other_engages": te(eo),
+                     "win_rate_post_cast": round(wr_p, 3) if wr_p is not None else None,
+                     "win_rate_other": round(wr_o, 3) if wr_o is not None else None,
+                     "engages_post_cast": ep.height, "source": C.SRC_S2}
+                if (nw >= min_n and lift and lift >= CD_WAIT_MIN_LIFT and z >= CD_WAIT_MIN_Z and k >= 3
+                        and wr_p is not None and wr_o is not None and wr_p >= wr_o + CD_WAIT_MIN_WR_GAIN):
+                    r["text"] = (f"Wait out {r['enemy']} {r['ability']} ({share:.0%} of winning engages start ≤30 s "
+                                 f"after it is spent, median {r['median_secs_post_cast']:.0f} s, vs {expo:.0%} of all "
+                                 f"windows; engage win rate {wr_p:.0%} post-cast vs {wr_o:.0%} otherwise; n={nw})")
+                    rules.append(r)
+                elif k:
+                    weak.append(r)
+        return sorted(rules, key=lambda r: -r["z"]), sorted(weak, key=lambda r: -r["z"])[:8]
+
+    # ── shop guardrails (Section 2) ──────────────────────────────────────────────────────────────────────────
+    def _primary_spike(self, rows: pl.DataFrame, weight: str | None) -> dict | None:
+        if self.spikes is None:
+            return None
+        x = self.spikes.filter(pl.col("source") == "stage1").join(
+            rows.select("match_id", "account_id", *([weight] if weight else [])), on=["match_id", "account_id"])
+        y = x.filter(pl.col("primary_spike_cat").is_not_null())
+        if y.height < 5:
+            return None
+        w = y[weight].to_numpy() if weight else np.ones(y.height)
+        cats = y["primary_spike_cat"].to_list()
+        tot = {c: float(w[[i for i, cc in enumerate(cats) if cc == c]].sum()) for c in set(cats)}
+        cat = max(tot, key=tot.get)
+        sel = y.with_columns(w_=pl.Series(w)).filter(pl.col("primary_spike_cat") == cat)
+        med = _wmedian(sel["primary_spike_s"].to_numpy(), sel["w_"].to_numpy())
+        return {"category": cat, "median_min": round(med / 60, 1), "share": round(tot[cat] / sum(tot.values()), 2),
+                "n": y.height, "never_crossed": x.height - y.height}
+
+    def _first_flex_min(self) -> float | None:
+        """Median per-team time of the first sustained 10th-slot buy (≥ 10 items held and still ≥ 10 at the next buy):
+        an upper-bound proxy for the first destroyed enemy Walker (= first Flex slot)."""
+        if self.spend is None:
+            return None
+        sp = (self.spend.filter(pl.col("source") == "stage1").sort("match_id", "account_id", "t_sec")
+              .with_columns(nxt=pl.col("occupied_slots").shift(-1).over("match_id", "account_id")))
+        f = sp.filter((pl.col("occupied_slots") >= 10) & (pl.col("nxt").fill_null(10) >= 10)).group_by(
+            "match_id", "team").agg(t=pl.col("t_sec").min())
+        return round(float(f["t"].median()) / 60, 1) if f.height else None
+
+    def shop_guardrails(self, nb: pl.DataFrame, allrows: pl.DataFrame, q: Query, items: list[dict]) -> dict:
+        prim, scope = self._primary_spike(nb, "w"), "neighbourhood"
+        if prim is None:
+            prim, scope = self._primary_spike(allrows, None), "hero pool"
+        out = {"primary_4800": (prim | {"scope": scope}) if prim else None, "warnings": [], "spike_jump": G.spike_jump()}
+        for r in items:
+            r["is_active"] = bool(self.meta.get(r["item_id"], {}).get("is_active"))
+            r["spike_flag"] = None
+            if prim and r["median_min"] is not None and r["median_min"] <= prim["median_min"] + SPIKE_WINDOW_MIN:
+                r["spike_flag"] = "helps_4.8k" if r["slot"] == prim["category"] else "off_color_pre_4.8k"
+        # 4-active cap: hero core spine (base pick ≥ 40%) + the counters in display order
+        core_act = [c["item"] for c in self._core if self.meta.get(c["item_id"], {}).get("is_active")]
+        core_ids = {c["item_id"] for c in self._core}
+        cum = len(core_act)
+        out["core_actives"] = core_act
+        for r in items[:12]:
+            if r["is_active"] and r["item_id"] not in core_ids:
+                cum += 1
+            r["actives_cum"] = cum
+            r["active_cap_flag"] = bool(r["is_active"] and r["item_id"] not in core_ids and cum > ACTIVE_CAP)
+        over = [r["item"] for r in items[:12] if r["active_cap_flag"]]
+        if over:
+            out["warnings"].append(f"4-active cap: core spine already has {len(core_act)} active(s) "
+                                   f"({', '.join(core_act) or '-'}); {', '.join(over)} would be active #{ACTIVE_CAP + 1}+ "
+                                   f"→ swap an active, or take a passive alternative")
+        # slot pressure before the first Flex slot: expected items held at that time if you follow the core spine
+        # (base pick ≥ 40%, bought by then) + the reactive counters bought by then, each weighted by how often the
+        # hero pool still holds it at that time once bought (T1 fillers are mostly sold)
+        flex = self._first_flex_min()
+        out["first_flex_min"] = flex
+        if flex:
+            ft = flex * 60
+            hb = (self.buys.join(allrows.select("match_id", "account_id"), on=["match_id", "account_id"])
+                  .filter(pl.col("t_buy") <= ft).group_by("item_id")
+                  .agg(hold=(pl.col("t_gone").is_null() | (pl.col("t_gone") > ft)).mean()))
+            hold = dict(hb.iter_rows())
+            spine = [(c["item"], hold.get(c["item_id"], 1.0)) for c in self._core if c["base_med_min"] <= flex]
+            extra = [(r["item"], hold.get(r["item_id"], 1.0)) for r in items[:12] if r["reactive"]
+                     and r["item_id"] not in core_ids and r["median_min"] is not None and r["median_min"] <= flex]
+            exp_ = sum(p_ for _, p_ in spine + extra)
+            out["slot_pressure"] = {"first_flex_min": flex, "core_spine_by_flex": [n for n, _ in spine],
+                                    "reactive_counters_by_flex": [n for n, _ in extra],
+                                    "expected_held": round(exp_, 1), "base_slots": BASE_SLOTS,
+                                    "hold_prob": {n: round(p_, 2) for n, p_ in spine + extra}}
+            if exp_ > BASE_SLOTS:
+                out["warnings"].append(
+                    f"slot pressure: core spine ({len(spine)}) + reactive counters ({len(extra)}: "
+                    f"{', '.join(n for n, _ in extra) or '-'}) bought before ~{flex} min (first 10th-slot buy, Flex "
+                    f"proxy) → ≈{exp_:.1f} items still held then > {BASE_SLOTS} base slots; plan which early item to sell")
+        return out
+
+    # ── ally counter redundancy ──────────────────────────────────────────────────────────────────────────────
+    def ally_redundancy(self, q: Query, items: list[dict]) -> list[str]:
+        if not (q.allies or q.ally_items):
+            return []
+        pool = self.eqs.filter(pl.col("pool_tier").is_not_null()).select("match_id", "account_id", "hero_id")
+        n_h = dict(pool.group_by("hero_id").len().iter_rows())
+        picks = (self.fb.join(pool.select("match_id", "account_id"), on=["match_id", "account_id"])
+                 .group_by("hero_id", "item_id").len())
+        pick = {(h, i): c / n_h[h] for h, i, c in picks.iter_rows() if n_h.get(h)}
+        fam_of = lambda tx: tx.get("team_redundancy") or ("shared_utility" if tx["is_reactive_counter"]
+                                                          and tx["counter_buckets"] == ["sustain_heal"] else None)
+        warns = []
+        for r in items:
+            r["ally_redundancy"] = []
+            tx = self.tax.get(r["item_id"], {})
+            fam = fam_of(tx) if tx else None
+            if not fam:
+                continue
+            same = [k for k, v in self.tax.items() if fam_of(v) == fam]
+            for ally, its in q.ally_items.items():
+                for i in its:
+                    if i in same:
+                        r["ally_redundancy"].append(f"{self.hname(ally)} owns {self.iname(i)} ({fam})")
+            for ally in q.allies:
+                best = max(((pick.get((ally, i), 0.0), i) for i in same), default=(0.0, None))
+                if best[1] is not None and best[0] >= ALLY_COMMON_PICK and not any(
+                        self.hname(ally) in x for x in r["ally_redundancy"]):
+                    r["ally_redundancy"].append(f"{self.hname(ally)} builds {self.iname(best[1])} in "
+                                                f"{best[0]:.0%} of Eternus games ({fam})")
+            if r["ally_redundancy"]:
+                warns.append(f"{r['item']}: " + "; ".join(r["ally_redundancy"]) + (
+                    " → diminishing stack, skip unless you are the main carrier" if fam == "diminishing"
+                    else " → one team copy covers it, spend the slot elsewhere"))
+        return warns
+
+    # ── Pos 1–6 readout (Section 4) ──────────────────────────────────────────────────────────────────────────
+    def pos_readout(self, nb: pl.DataFrame, q: Query) -> dict:
+        base = self.eqs.filter((pl.col("hero_id") == q.hero) & pl.col("pool_tier").is_not_null()
+                               & pl.col("team_nw_rank_15m").is_not_null())
+        def dist(rows, w=None):
+            rows = rows.filter(pl.col("team_nw_rank_15m").is_not_null())
+            if not rows.height:
+                return None
+            ww = rows[w].to_numpy() if w else np.ones(rows.height)
+            rk = rows["team_nw_rank_15m"].to_numpy()
+            tot = ww.sum()
+            by = {str(k): round(float(ww[rk == k].sum() / tot), 3) for k in range(1, 7)}
+            return {"core": round(float(ww[rk <= 3].sum() / tot), 3), "utility": round(float(ww[rk >= 4].sum() / tot), 3),
+                    "by_pos": by, "n": rows.height}
+        return {"neighbourhood": dist(nb, "w"), "hero_base": dist(base), "filter": q.pos}
+
     def run(self, q: Query) -> dict:
         nb, meta = self.neighbourhood(q)
         allrows = meta.pop("_all")
         items, delayed = self.counter_items(nb, allrows, q)
+        guard = self.shop_guardrails(nb, allrows, q, items)
+        guard["ally_warnings"] = self.ally_redundancy(q, items)
         ea, ea_base = self.traffic_light(q, allrows)
         play, play_meta = self.playstyle(nb, q, allrows)
+        cd_rules, cd_weak = self.cooldown_wait(self.s2_encounters(q), q.enemies)
+        farm = F.hero_summary(q.hero, q.pos if q.pos in ("core", "utility") else "all")
         return {"query": {"hero": self.hname(q.hero), "enemies": [self.hname(h) for h in q.enemies],
                           "lane": [self.hname(h) for h in q.lane],
                           "fed": {self.hname(h): [self.iname(i) for i in v] for h, v in q.fed.items()},
-                          "state": q.state, "noob_mode": q.noob_mode, "k": q.k},
+                          "state": q.state, "noob_mode": q.noob_mode, "k": q.k,
+                          "allies": [self.hname(h) for h in q.allies],
+                          "ally_items": {self.hname(h): [self.iname(i) for i in v] for h, v in q.ally_items.items()},
+                          "zone": q.zone, "pos": q.pos},
                 "meta": meta, "receipts": self.receipts(nb, q), "counter_items": items, "delayed_core": delayed,
+                "shop_guardrails": guard,
                 "unusual": self.unusual(nb, q), "playstyle": play, "playstyle_replay_nb": play_meta,
-                "engage_avoid": ea, "engage_baseline": ea_base}
+                "pos_readout": self.pos_readout(nb, q), "farming": farm,
+                "engage_avoid": ea, "engage_baseline": ea_base,
+                "cooldown_wait": {"rules": cd_rules, "candidates_below_threshold": cd_weak,
+                                  "criteria": {"min_winning_engages": CD_WAIT_MIN_N, "min_lift": CD_WAIT_MIN_LIFT,
+                                               "min_z": CD_WAIT_MIN_Z, "min_win_rate_gain": CD_WAIT_MIN_WR_GAIN,
+                                               "window_s": 30}}}

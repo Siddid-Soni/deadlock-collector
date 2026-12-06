@@ -306,7 +306,8 @@ def run(cv: int, empirical: dict[int, dict] | None = None) -> dict:
 
 
 OVERRIDES_PATH = Path(__file__).with_name("taxonomy_overrides.json")
-OVERRIDABLE = {"counter_buckets", "is_reactive_counter", "execution_tax", "mechanics_summary"}
+OVERRIDABLE = {"counter_buckets", "is_reactive_counter", "execution_tax", "mechanics_summary", "team_redundancy"}
+TEAM_REDUNDANCY = (None, "diminishing", "shared_utility")
 _logged: set[int] = set()
 _warned: set[tuple] = set()
 
@@ -351,6 +352,8 @@ def apply_overrides(items: dict, cv: int, log=None) -> list[str]:
                 raise ValueError(f"taxonomy override {key}: bad counter_buckets {v}")
             if f == "execution_tax" and v not in C.EXECUTION_TAX:
                 raise ValueError(f"taxonomy override {key}: bad execution_tax {v}")
+            if f == "team_redundancy" and v not in TEAM_REDUNDANCY:
+                raise ValueError(f"taxonomy override {key}: bad team_redundancy {v}")
             if items[k].get(f) != v:
                 changes.append(f"{f} {items[k].get(f)!r}→{v!r}")
             items[k][f] = v

@@ -33,6 +33,12 @@ def parse(argv=None):
                    help="suggest passive substitutes for active items (default on)")
     p.add_argument("--k", type=int, default=20)
     p.add_argument("--min-matches", type=int, default=C.MIN_MATCHES_DEFAULT)
+    p.add_argument("--allies", default="", help="comma-separated teammates (ally counter redundancy in Section 2)")
+    p.add_argument("--ally-items", default="", help='teammates\' completed items, "Hero:Item+Item,Hero:Item"')
+    p.add_argument("--zone", choices=["all", "open_map", "objective"], default="all",
+                   help="Section 5 [S2] encounter scope by fight zone (default all, with an open-map bias check)")
+    p.add_argument("--pos", default=None, help="farm-priority filter: core | utility | 1-6 (team net-worth rank at 15 m)")
+    p.add_argument("--show-farming", action="store_true", help="print the full farming benchmark block")
     p.add_argument("--json", action="store_true")
     return p.parse_args(argv)
 
@@ -49,21 +55,47 @@ def main(argv=None) -> int:
     for h in lane + list(fed):
         if h not in enemies:
             enemies.append(h)
+    allies = [io.resolve_hero(x) for x in a.allies.split(",") if x.strip()]
+    ally_items: dict[int, list[int]] = {}
+    for f in (x for x in a.ally_items.split(",") if x.strip()):
+        h, _, items = f.partition(":")
+        hid = io.resolve_hero(h)
+        ally_items.setdefault(hid, []).extend(io.resolve_item(i) for i in items.split("+") if i.strip())
+        if hid not in allies:
+            allies.append(hid)
+    if a.pos and a.pos not in ("core", "utility") and not (a.pos.isdigit() and 1 <= int(a.pos) <= 6):
+        raise SystemExit("--pos must be core, utility or 1-6")
     res = Engine().run(Query(hero=hero, enemies=enemies, lane=lane, fed=fed, state=a.state, noob_mode=a.noob_mode,
-                             k=a.k, min_matches=a.min_matches))
+                             k=a.k, min_matches=a.min_matches, allies=allies, ally_items=ally_items, zone=a.zone,
+                             pos=a.pos))
     if a.json:
         print(json.dumps(res, indent=1, default=str))
         return 0
-    render(res)
+    render(res, show_farming=a.show_farming)
     return 0
 
 
-def render(res: dict) -> None:
+GUARD = {"helps_4.8k": "[green]✓ helps 4.8k[/]", "off_color_pre_4.8k": "[yellow]⚠ off-color pre-4.8k[/]"}
+
+
+def _guard_cell(r: dict) -> str:
+    parts = [GUARD[r["spike_flag"]]] if r.get("spike_flag") else []
+    if r.get("active_cap_flag"):
+        parts.append(f"[red]⚠ active #{r['actives_cum']} > 4[/]")
+    if r.get("ally_redundancy"):
+        parts.append("[yellow]⚠ ally: " + escape("; ".join(r["ally_redundancy"])) + "[/]")
+    return " · ".join(parts) or "-"
+
+
+def render(res: dict, show_farming: bool = False) -> None:
     con = Console() if sys.stdout.isatty() else Console(width=200)
     q, m = res["query"], res["meta"]
     fed = "; ".join(f"{h}: {' + '.join(v)}" for h, v in q["fed"].items()) or "-"
+    extra = "".join(f"  |  {k} {v}" for k, v in (("allies", ", ".join(q.get("allies") or [])),
+                                                ("zone", q.get("zone") if q.get("zone") != "all" else ""),
+                                                ("pos", q.get("pos") or "")) if v)
     con.rule(f"[bold]{q['hero']}[/] vs {', '.join(q['enemies'])}  |  lane {', '.join(q['lane']) or '-'}  |  fed {fed}  |  "
-             f"state {q['state']}")
+             f"state {q['state']}{extra}")
     pool = "[yellow]Tier-2 fallback ON[/] (name-linked leaderboard, badge<111 included)" if m["tier2_fallback"] \
         else "[green]Tier-1 strict (badge ≥ 111)[/]"
     con.print(f"Pool: {pool} · {m['pool_rows']} {q['hero']} rows ({m['tier1_rows']} T1, {m['tier1_high_sim']} with "
@@ -82,7 +114,7 @@ def render(res: dict) -> None:
 
     t = Table(title=f"2 · Counter-item diff (Lift ≥ {C.LIFT_MIN})", header_style="bold")
     for c in ("item", "slot/T", "counters", "nb pick", "base", "Lift", "med min", "targets", "delayed core",
-              "EQS gain", "noob drop-in (≤T, ±5m)", "late-game alt"):
+              "EQS gain", "noob drop-in (≤T, ±5m)", "late-game alt", "4.8k / actives / ally"):
         t.add_column(c, overflow="fold")
     for r in res["counter_items"][:12]:
         t.add_row(f"{r['item']}{'' if r['execution_tax'] == 'passive' else ' ⚡' if r['execution_tax'] == 'simple_active' else ' ⏱'}"
@@ -94,8 +126,21 @@ def render(res: dict) -> None:
                   if r["targets"] else "-",
                   f"{r['delayed_core']} (+{r['delay_min']}m)" if r["delayed_core"] else "-",
                   f"{r['eqs_gain']:+.2f} ({r['eqs_gain_src']})" if r["eqs_gain"] is not None else "-",
-                  "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-")
+                  "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-",
+                  _guard_cell(r))
     con.print(t)
+    g = res.get("shop_guardrails") or {}
+    pr = g.get("primary_4800")
+    if pr:
+        j = (g.get("spike_jump") or {}).get(pr["category"])
+        con.print(f"[bold]4.8k spike & 4-active guardrail:[/] primary category [bold]{pr['category']}[/] "
+                  f"({pr['share']:.0%} of {pr['n']} {pr['scope']} players cross 4,800 there first, median "
+                  f"{pr['median_min']} min{f'; bonus {j[0]:g}%→{j[1]:g}%' if j else ''}). Counters bought by "
+                  f"{pr['median_min'] + 2:g} min: ✓ on-color adds to the spike, ⚠ off-color delays it. Core spine "
+                  f"actives: {', '.join(g.get('core_actives') or []) or 'none'}"
+                  + (f" · first Flex slot ≈{g['first_flex_min']} min (first 10th-slot buy)" if g.get("first_flex_min") else ""))
+    for w in (g.get("warnings") or []) + (g.get("ally_warnings") or []):
+        con.print(f"[red]⚠ {escape(w)}[/]")
     con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets: \\[attr n=X] = mean "
               "probability over the X harness-agent pre-buy attributions of this item; Hero (score, present/X) = mean "
               "probability over only the buys whose match had that enemy (neighbourhood, else hero pool when the "
@@ -131,6 +176,37 @@ def render(res: dict) -> None:
                   str(r["delta"] if r["delta"] is not None else "insufficient telemetry"), str(r["n_nb"]),
                   r.get("scope", "-"))
     con.print(t)
+    pos = res.get("pos_readout") or {}
+    if pos.get("neighbourhood") and pos.get("hero_base"):
+        a_, b_ = pos["neighbourhood"], pos["hero_base"]
+        con.print(f"Pos (team net-worth rank at 15 m): this matchup [bold]Pos 1-3 Core {a_['core']:.0%} / Pos 4-6 Utility "
+                  f"{a_['utility']:.0%}[/] (n{a_['n']}) vs hero baseline Core {b_['core']:.0%} / Utility "
+                  f"{b_['utility']:.0%} (n{b_['n']}) · by Pos " + " ".join(f"{k}:{v:.0%}" for k, v in a_["by_pos"].items())
+                  + (f" · filter --pos {pos['filter']}" if pos.get("filter") else ""))
+    fm = res.get("farming")
+    if fm:
+        nw = fm["nw"]
+        con.print(f"[dim]Farming ({fm['pos_bucket']}, {fm['n']} high-EQS replays): souls p50 @10m {nw[10][1]:,.0f} "
+                  f"(p25–p75 {nw[10][0]:,.0f}–{nw[10][2]:,.0f}), @20m {nw[20][1]:,.0f} · longest idle streak p50/p75 "
+                  f"{fm['idle_max_streak_s'][0]:.0f}/{fm['idle_max_streak_s'][1]:.0f} s · on-lane free time after 10m "
+                  f"with 2+ teammates in 30 m: {fm['crowd30']['2+']:.0%} (45 m: {fm['crowd45']['2+']:.0%})[/]"
+                  if nw.get(10) and nw[10][1] is not None and nw.get(20) and nw[20][1] is not None else
+                  f"[dim]Farming: thin benchmark (n{fm['n']})[/]")
+        if show_farming:
+            t2 = Table(title="Farming benchmarks (p25 / p50 / p75)", header_style="bold")
+            for c in ("metric", "p25", "p50", "p75"):
+                t2.add_column(c)
+            for m_, v in nw.items():
+                t2.add_row(f"souls @ {m_} min", *[f"{x:,.0f}" if x is not None else "-" for x in v])
+            t2.add_row("longest idle streak s", "-", *[str(x) for x in fm["idle_max_streak_s"]])
+            t2.add_row("idle min 0–10", "-", *[str(x) for x in fm["idle_min_0_10"]])
+            t2.add_row("idle min 10–20", "-", *[str(x) for x in fm["idle_min_10_20"]])
+            for r_ in ("30", "45"):
+                cw = fm[f"crowd{r_}"]
+                t2.add_row(f"teammates in {r_} m (0/1/2+)", "-", " / ".join(f"{cw[k]:.0%}" if cw[k] is not None else "-"
+                                                                       for k in ("0", "1", "2+")), "-")
+            t2.add_row("expected trooper-soul share", "-", f"{fm['wave_share_30']:.0%}" if fm["wave_share_30"] else "-", "-")
+            con.print(t2)
 
     base = res.get("engage_baseline") or {}
     bl = lambda k, lbl: (f"{lbl} Eng {base[k]['eng']:.0%} (n{base[k]['n_win']}) · trade {base[k]['trade_eff']:.2f} "
@@ -138,8 +214,8 @@ def render(res: dict) -> None:
                          if k in base else f"{lbl} n/a")
     t = Table(title=f"5 · Engage / Avoid  —  {q['hero']} high-EQS [S2] baseline: {bl('1v1', '1v1')}  |  "
                     f"{bl('group', 'Group')}", header_style="bold")
-    for c in ("enemy", "[S2] 1v1", "[S2] Group  (2v1_adv + teamfight)", "[S1] overall EQS", "item-spike flips",
-              "source"):
+    for c in ("enemy", "[S2] 1v1", "[S2] Group  (2v1_adv + teamfight)", "[S1] overall EQS",
+              "item-spike / ult-unlock flips", "zone check", "source"):
         t.add_column(escape(c), overflow="fold")
 
     def s2(c):
@@ -162,8 +238,21 @@ def render(res: dict) -> None:
                 [f"[dim]{TAG[f['source']]} {escape(f['text'])}[/]" for f in r.get("flips_suppressed", [])]
         t.add_row(r["enemy"] + (" [red](fed)[/]" if r["fed"] else ""), s2(r["1v1"]), s2(r["group"]),
                   f"{TAG[C.SRC_S1]} {LIGHT[o['light']]} {o['eqs_vs_enemy']} (n{o['n']})" if o else "-",
-                  "; ".join(flips) or "-", r["source"])
+                  "; ".join(flips) or "-", escape("; ".join(r.get("zone_flags") or [])) or "[dim]ok[/]"
+                  if r.get("zone_breakdown") is not None else "-", r["source"])
     con.print(t)
+    cw = res.get("cooldown_wait") or {}
+    if cw.get("rules"):
+        con.print("[bold]Cooldown-wait rules[/] (high-EQS winning pro-initiated engages vs exposure):")
+        for r_ in cw["rules"]:
+            con.print(f"  [cyan]\\[S2][/] {escape(r_['text'])}  [dim](lift {r_['lift']}×, z {r_['z']}, trade post-cast "
+                      f"{r_['trade_post_cast_engages']} vs other {r_['trade_other_engages']})[/]")
+    else:
+        weak = cw.get("candidates_below_threshold") or []
+        con.print("[dim]Cooldown-wait rules: none clear n ≥ 10 winning engages, lift ≥ 1.5×, z ≥ 2, post-cast win "
+                  "rate ≥ other engages + 5pp"
+                  + (f" (closest: {weak[0]['enemy']} {weak[0]['ability']} {weak[0]['share_post_cast']:.0%} vs "
+                     f"{weak[0]['exposure']:.0%}, n{weak[0]['winning_engages']})" if weak else "") + "[/]")
     con.print(f"[dim]\\[S2] = replay telemetry for {q['hero']}'s high-EQS players (EQS ≥ {C.GOOD_EQS}), 1v1 vs Group "
               f"(2v1_adv + teamfight; 1v2_disadv excluded). Eng% = share of ALL proximity windows (walk-aways included) "
               f"where the pro dealt damage within 5 s; trade/WTE = every fight in a window, pro- OR enemy-initiated "
@@ -174,7 +263,10 @@ def render(res: dict) -> None:
               f"verdict's own unit (fights for trade verdicts, windows for Eng% verdicts); {C.S2_MIN_N} ≤ n < "
               f"{C.S2_CONF_N} shows CAREFUL · leans X (low n) (--json confidence: low). WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
               f"metadata-only EQS estimate (absolute 0.45/0.55 cutoffs). Flips need ≥{C.FLIP_MIN_S2} fights \\[S2] / "
-              f"≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change.[/]")
+              f"≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change; pre-3.2k → post-ult "
+              f"flips compare fights before 10:00 by whether the enemy had 3,200 souls (Boon 7 ultimate), ≥8 fights each "
+              f"side. zone check = verdict recomputed without Walker / Unstable Rift windows (vs the same-scope "
+              f"baseline); --zone open_map|objective restricts the whole section.[/]")
 
 
 if __name__ == "__main__":

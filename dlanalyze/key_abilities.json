@@ -1,0 +1,908 @@
+{
+ "_doc": "Key enemy cooldowns for cooldown-wait rules. ultimate = heroes.json signature4; cc = signature ability with hard-CC onset rate ≥ 0.4 over ≥ 30 casts in landed replays (dlanalyze.gamedata.discover_key_abilities). Regenerate after a patch; hand edits are allowed.",
+ "_baseline": {
+  "gun_median": 0.072,
+  "gun_p90": 0.168
+ },
+ "heroes": {
+  "1": {
+   "hero": "Infernus",
+   "abilities": [
+    {
+     "ability_id": 1142270357,
+     "name": "Concussive Combustion",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 206,
+     "cc_onset_rate": 0.83
+    }
+   ]
+  },
+  "2": {
+   "hero": "Seven",
+   "abilities": [
+    {
+     "ability_id": 1074714947,
+     "name": "Static Charge",
+     "slot": "signature2",
+     "kind": "cc",
+     "casts_seen": 831,
+     "cc_onset_rate": 0.859
+    },
+    {
+     "ability_id": 2061574352,
+     "name": "Storm Cloud",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 480,
+     "cc_onset_rate": 0.14
+    }
+   ]
+  },
+  "3": {
+   "hero": "Vindicta",
+   "abilities": [
+    {
+     "ability_id": 775377419,
+     "name": "Assassinate",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 835,
+     "cc_onset_rate": 0.095
+    }
+   ]
+  },
+  "4": {
+   "hero": "Lady Geist",
+   "abilities": [
+    {
+     "ability_id": 1307289689,
+     "name": "Soul Exchange",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 101,
+     "cc_onset_rate": 0.535
+    }
+   ]
+  },
+  "6": {
+   "hero": "Abrams",
+   "abilities": [
+    {
+     "ability_id": 2824119765,
+     "name": "Shoulder Charge",
+     "slot": "signature2",
+     "kind": "cc",
+     "casts_seen": 1133,
+     "cc_onset_rate": 0.748
+    },
+    {
+     "ability_id": 509856396,
+     "name": "Seismic Impact",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 244,
+     "cc_onset_rate": 0.832
+    }
+   ]
+  },
+  "7": {
+   "hero": "Wraith",
+   "abilities": [
+    {
+     "ability_id": 2981692841,
+     "name": "Telekinesis",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 99,
+     "cc_onset_rate": 0.091
+    }
+   ]
+  },
+  "8": {
+   "hero": "McGinnis",
+   "abilities": [
+    {
+     "ability_id": 3503044146,
+     "name": "Heavy Barrage",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 149,
+     "cc_onset_rate": 0.067
+    }
+   ]
+  },
+  "10": {
+   "hero": "Paradox",
+   "abilities": [
+    {
+     "ability_id": 2917891787,
+     "name": "Paradoxical Swap",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 436,
+     "cc_onset_rate": 0.482
+    }
+   ]
+  },
+  "11": {
+   "hero": "Dynamo",
+   "abilities": [
+    {
+     "ability_id": 249410288,
+     "name": "Singularity",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 279,
+     "cc_onset_rate": 0.09
+    }
+   ]
+  },
+  "12": {
+   "hero": "Kelvin",
+   "abilities": [
+    {
+     "ability_id": 3826390464,
+     "name": "Frozen Shelter",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "13": {
+   "hero": "Haze",
+   "abilities": [
+    {
+     "ability_id": 2948410412,
+     "name": "Sleep Dagger",
+     "slot": "signature1",
+     "kind": "cc",
+     "casts_seen": 1292,
+     "cc_onset_rate": 0.926
+    },
+    {
+     "ability_id": 731943444,
+     "name": "Bullet Dance",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 526,
+     "cc_onset_rate": 0.226
+    }
+   ]
+  },
+  "14": {
+   "hero": "Holliday",
+   "abilities": [
+    {
+     "ability_id": 3190606822,
+     "name": "Spirit Lasso",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 227,
+     "cc_onset_rate": 0.128
+    }
+   ]
+  },
+  "15": {
+   "hero": "Bebop",
+   "abilities": [
+    {
+     "ability_id": 3832675871,
+     "name": "Hyper Beam",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 499,
+     "cc_onset_rate": 0.05
+    }
+   ]
+  },
+  "16": {
+   "hero": "Calico",
+   "abilities": [
+    {
+     "ability_id": 2054144742,
+     "name": "Return to Shadows",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 574,
+     "cc_onset_rate": 0.091
+    }
+   ]
+  },
+  "17": {
+   "hero": "Grey Talon",
+   "abilities": [
+    {
+     "ability_id": 512733154,
+     "name": "Spirit Snare",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 692,
+     "cc_onset_rate": 0.899
+    },
+    {
+     "ability_id": 3242902780,
+     "name": "Guided Owl",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 521,
+     "cc_onset_rate": 0.679
+    }
+   ]
+  },
+  "18": {
+   "hero": "Mo & Krill",
+   "abilities": [
+    {
+     "ability_id": 1917840730,
+     "name": "Combo",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 149,
+     "cc_onset_rate": 0.067
+    }
+   ]
+  },
+  "19": {
+   "hero": "Shiv",
+   "abilities": [
+    {
+     "ability_id": 1835738020,
+     "name": "Killing Blow",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 372,
+     "cc_onset_rate": 0.081
+    }
+   ]
+  },
+  "20": {
+   "hero": "Ivy",
+   "abilities": [
+    {
+     "ability_id": 3642273386,
+     "name": "Stone Form",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 244,
+     "cc_onset_rate": 0.75
+    },
+    {
+     "ability_id": 1247583368,
+     "name": "Air Drop",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 315,
+     "cc_onset_rate": 0.511
+    }
+   ]
+  },
+  "21": {
+   "hero": "Kali",
+   "abilities": [
+    {
+     "ability_id": 488392205,
+     "name": "ability_kali_trappers_bolo",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "25": {
+   "hero": "Warden",
+   "abilities": [
+    {
+     "ability_id": 2702908623,
+     "name": "Last Stand",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 683,
+     "cc_onset_rate": 0.152
+    }
+   ]
+  },
+  "27": {
+   "hero": "Yamato",
+   "abilities": [
+    {
+     "ability_id": 3319782965,
+     "name": "Shadow Transformation",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "31": {
+   "hero": "Lash",
+   "abilities": [
+    {
+     "ability_id": 397010810,
+     "name": "Death Slam",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 455,
+     "cc_onset_rate": 0.446
+    }
+   ]
+  },
+  "35": {
+   "hero": "Viscous",
+   "abilities": [
+    {
+     "ability_id": 4206531918,
+     "name": "Goo Ball",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 330,
+     "cc_onset_rate": 0.842
+    }
+   ]
+  },
+  "38": {
+   "hero": "Gunslinger",
+   "abilities": [
+    {
+     "ability_id": 3248109871,
+     "name": "Demontrigger Blitz",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "39": {
+   "hero": "The Boss",
+   "abilities": [
+    {
+     "ability_id": 3908497730,
+     "name": "yakuza_setting_sun",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "48": {
+   "hero": "Wrecker",
+   "abilities": [
+    {
+     "ability_id": 3426178920,
+     "name": "Overload",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "49": {
+   "hero": "Rutger",
+   "abilities": [
+    {
+     "ability_id": 363299194,
+     "name": "rutger_pulse",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "50": {
+   "hero": "Pocket",
+   "abilities": [
+    {
+     "ability_id": 2954330093,
+     "name": "Affliction",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 342,
+     "cc_onset_rate": 0.079
+    }
+   ]
+  },
+  "51": {
+   "hero": "Thumper",
+   "abilities": [
+    {
+     "ability_id": 2563620507,
+     "name": "thumper_ability_4",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "52": {
+   "hero": "Mirage",
+   "abilities": [
+    {
+     "ability_id": 2604653402,
+     "name": "Traveler",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "54": {
+   "hero": "Cadence",
+   "abilities": [
+    {
+     "ability_id": 599532073,
+     "name": "cadence_ability_crescendo",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "56": {
+   "hero": "Bomber",
+   "abilities": [
+    {
+     "ability_id": 3232290270,
+     "name": "ability_bomber_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "57": {
+   "hero": "Shield Guy",
+   "abilities": [
+    {
+     "ability_id": 2824729668,
+     "name": "ability_shieldguy_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "58": {
+   "hero": "Vyper",
+   "abilities": [
+    {
+     "ability_id": 1594727071,
+     "name": "Petrifying Bola",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 211,
+     "cc_onset_rate": 0.739
+    }
+   ]
+  },
+  "59": {
+   "hero": "Vandal",
+   "abilities": [
+    {
+     "ability_id": 916959628,
+     "name": "citadel_ability_vandal_overflow",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "60": {
+   "hero": "Sinclair",
+   "abilities": [
+    {
+     "ability_id": 2142213586,
+     "name": "Rabbit Hex",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 219,
+     "cc_onset_rate": 0.826
+    },
+    {
+     "ability_id": 191022746,
+     "name": "Audience Participation",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "61": {
+   "hero": "Trapper",
+   "abilities": [
+    {
+     "ability_id": 2876116869,
+     "name": "Crawling Plague",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "62": {
+   "hero": "Raven",
+   "abilities": [
+    {
+     "ability_id": 1101238302,
+     "name": "Revelation",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "63": {
+   "hero": "Mina",
+   "abilities": [
+    {
+     "ability_id": 3379486147,
+     "name": "Nox Nostra",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 410,
+     "cc_onset_rate": 0.088
+    }
+   ]
+  },
+  "64": {
+   "hero": "Drifter",
+   "abilities": [
+    {
+     "ability_id": 1168182161,
+     "name": "Eternal Night",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "65": {
+   "hero": "Venator",
+   "abilities": [
+    {
+     "ability_id": 1764146857,
+     "name": "Gutshot",
+     "slot": "signature2",
+     "kind": "cc",
+     "casts_seen": 1063,
+     "cc_onset_rate": 0.512
+    },
+    {
+     "ability_id": 2918874166,
+     "name": "Ira Domini",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 528,
+     "cc_onset_rate": 0.127
+    }
+   ]
+  },
+  "66": {
+   "hero": "Victor",
+   "abilities": [
+    {
+     "ability_id": 3493884851,
+     "name": "Shocking Reanimation",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 477,
+     "cc_onset_rate": 0.145
+    }
+   ]
+  },
+  "67": {
+   "hero": "Paige",
+   "abilities": [
+    {
+     "ability_id": 3054993162,
+     "name": "Captivating Read",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 693,
+     "cc_onset_rate": 0.817
+    },
+    {
+     "ability_id": 1841901343,
+     "name": "Rallying Charge",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 327,
+     "cc_onset_rate": 0.835
+    }
+   ]
+  },
+  "68": {
+   "hero": "Boho",
+   "abilities": [
+    {
+     "ability_id": 1815345037,
+     "name": "ability_boho_ridebroom",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "69": {
+   "hero": "The Doorman",
+   "abilities": [
+    {
+     "ability_id": 1719512318,
+     "name": "Luggage Cart",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 491,
+     "cc_onset_rate": 0.43
+    },
+    {
+     "ability_id": 1703045691,
+     "name": "Hotel Guest",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 175,
+     "cc_onset_rate": 0.909
+    }
+   ]
+  },
+  "70": {
+   "hero": "Skyrunner",
+   "abilities": [
+    {
+     "ability_id": 3248109871,
+     "name": "Demontrigger Blitz",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "71": {
+   "hero": "Swan",
+   "abilities": [
+    {
+     "ability_id": 1048488396,
+     "name": "ability_swan_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "72": {
+   "hero": "Billy",
+   "abilities": [
+    {
+     "ability_id": 3762861984,
+     "name": "Chain Gang",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 252,
+     "cc_onset_rate": 0.063
+    }
+   ]
+  },
+  "73": {
+   "hero": "Druid",
+   "abilities": [
+    {
+     "ability_id": 2510227556,
+     "name": "ability_druid_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "74": {
+   "hero": "Graf",
+   "abilities": [
+    {
+     "ability_id": 2561043068,
+     "name": "ability_graf_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "75": {
+   "hero": "Fortuna",
+   "abilities": [
+    {
+     "ability_id": 3632058121,
+     "name": "ability_fortuna_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "76": {
+   "hero": "Graves",
+   "abilities": [
+    {
+     "ability_id": 4110547059,
+     "name": "Borrowed Decree",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 300,
+     "cc_onset_rate": 0.063
+    }
+   ]
+  },
+  "77": {
+   "hero": "Apollo",
+   "abilities": [
+    {
+     "ability_id": 494112189,
+     "name": "Itani Lo Sahn",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 163,
+     "cc_onset_rate": 0.301
+    }
+   ]
+  },
+  "78": {
+   "hero": "Deadman Danny",
+   "abilities": [
+    {
+     "ability_id": 1026127931,
+     "name": "Close The Deal",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 124,
+     "cc_onset_rate": 0.669
+    }
+   ]
+  },
+  "79": {
+   "hero": "Rem",
+   "abilities": [
+    {
+     "ability_id": 2396527575,
+     "name": "Naptime",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 242,
+     "cc_onset_rate": 0.083
+    }
+   ]
+  },
+  "80": {
+   "hero": "Silver",
+   "abilities": [
+    {
+     "ability_id": 515791019,
+     "name": "Lycan Curse",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "81": {
+   "hero": "Celeste",
+   "abilities": [
+    {
+     "ability_id": 2590796390,
+     "name": "Shining Wonder",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 359,
+     "cc_onset_rate": 0.114
+    }
+   ]
+  },
+  "82": {
+   "hero": "Opera",
+   "abilities": [
+    {
+     "ability_id": 463497510,
+     "name": "ability_opera_ult",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 0,
+     "cc_onset_rate": null
+    }
+   ]
+  },
+  "84": {
+   "hero": "Rat King",
+   "abilities": [
+    {
+     "ability_id": 1627989937,
+     "name": "Rule, Ratannia!",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 76,
+     "cc_onset_rate": 0.132
+    }
+   ]
+  },
+  "85": {
+   "hero": "Solomon",
+   "abilities": [
+    {
+     "ability_id": 2424652896,
+     "name": "Rook Battery",
+     "slot": "signature3",
+     "kind": "cc",
+     "casts_seen": 372,
+     "cc_onset_rate": 0.917
+    },
+    {
+     "ability_id": 1389230689,
+     "name": "Develop Queen",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 293,
+     "cc_onset_rate": 0.273
+    }
+   ]
+  },
+  "86": {
+   "hero": "Violet",
+   "abilities": [
+    {
+     "ability_id": 2516700978,
+     "name": "Abstract Landscape",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 357,
+     "cc_onset_rate": 0.81
+    }
+   ]
+  },
+  "87": {
+   "hero": "Nurse Harrow",
+   "abilities": [
+    {
+     "ability_id": 3427093887,
+     "name": "Lurking Terrors",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 117,
+     "cc_onset_rate": 0.06
+    }
+   ]
+  },
+  "88": {
+   "hero": "Baba",
+   "abilities": [
+    {
+     "ability_id": 299875845,
+     "name": "Feed The Birds",
+     "slot": "signature4",
+     "kind": "ultimate",
+     "casts_seen": 144,
+     "cc_onset_rate": 0.125
+    }
+   ]
+  }
+ }
+}
