@@ -97,9 +97,11 @@ def render(res: dict) -> None:
                   "; ".join(r["substitutes"]) or "-", "; ".join(r.get("late_game_alts") or []) or "-")
     con.print(t)
     con.print("[dim]⚡ simple active · ⏱ timing-critical active · ʀ reactive counter · targets: \\[attr n=X] = mean "
-              "probability over X harness-agent pre-buy attributions of this item (neighbourhood, else hero pool; "
-              f"--json attributed_scope), shown only with n ≥ {C.ATTR_MIN_N} and a queried enemy at ≥ "
-              f"{C.ATTR_MIN_SCORE} (thinner ones stay in --json) · \\[prior] = taxonomy bucket × "
+              "probability over the X harness-agent pre-buy attributions of this item; Hero (score, present/X) = mean "
+              "probability over only the buys whose match had that enemy (neighbourhood, else hero pool when the "
+              "neighbourhood is thin; --json attributed_scope / attributed_target_detail), shown only with X ≥ "
+              f"{C.ATTR_MIN_N}, present ≥ {C.ATTR_MIN_PRESENT} and score ≥ {C.ATTR_MIN_SCORE} (thinner ones stay in "
+              f"--json) · \\[prior] = taxonomy bucket × "
               "enemy threat prior · drop-in = same/lower tier, bought "
               f"within ±{C.NOOB_MAX_BUY_GAP_MIN:g} min, lower execution tax, ≥{C.NOOB_GAIN_SHARE:.0%} of the EQS gain "
               "on the same population; late-game alts are higher-tier passives for the same threat (timing tradeoff)[/]")

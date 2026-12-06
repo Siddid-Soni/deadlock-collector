@@ -96,6 +96,19 @@ LOG = C.DATA / "stage2_run.log"
 UNIT = "dlcollect-stage2"
 
 
+def _eta_clock(eta_s: float, now: float | None = None) -> str:
+    """Finish time: 'HH:MM' today, 'Tue 20:33 (+1d)' on a later calendar day."""
+    import datetime as dt
+    t0 = dt.datetime.fromtimestamp(time.time() if now is None else now)
+    t1 = t0 + dt.timedelta(seconds=eta_s)
+    days = (t1.date() - t0.date()).days
+    return t1.strftime("%H:%M") if days == 0 else f"{t1.strftime('%a %H:%M')} (+{days}d)"
+
+
+def _dur(minutes: float) -> str:
+    return f"{minutes:.0f} min" if minutes < 90 else f"{minutes / 60:.1f} h"
+
+
 def collector_progress(log_path=LOG) -> dict:
     """Parse the most recent run in data/stage2_run.log: replays done (incl. those skipped as already processed),
     failures, rate and ETA. Read-only; never touches the running unit."""
@@ -128,7 +141,7 @@ def collector_progress(log_path=LOG) -> dict:
         if att and att < tot and out["unit_state"] == "active":
             eta = el / att * (tot - att)
             out["eta_min"] = round(eta / 60)
-            out["eta_clock"] = time.strftime("%H:%M", time.localtime(time.time() + eta))
+            out["eta_clock"] = _eta_clock(eta)
     return out
 
 
@@ -140,7 +153,7 @@ def cmd_status(a) -> None:
     if "replays_total" in cp:
         print(f" · {cp['replays_done']}/{cp['replays_total']} replays done ({cp['skipped_already_done']} from earlier "
               f"runs + {cp['parsed']} parsed this run, {cp['failed']} failed) · {cp.get('elapsed_min', 0)} min elapsed"
-              + (f" · ETA ≈{cp['eta_min']} min (~{cp['eta_clock']})" if "eta_min" in cp else ""))
+              + (f" · ETA ≈{_dur(cp['eta_min'])} (~{cp['eta_clock']})" if "eta_min" in cp else ""))
     else:
         print()
     landed = io.stage2_match_ids()

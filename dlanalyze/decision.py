@@ -226,17 +226,35 @@ class Engine:
 
         qv_by_hero = {h: (self.threat.get(h) or {}).get("threat", {}) for h in q.enemies}
         # attributed targets: harness-agent buy attributions of this hero, neighbourhood first, else the hero pool
-        attr = {}                                    # scope → item → {"n": buys, "p": {enemy hero: Σ probability}}
+        # scope → item → {"n": buys, "p": {enemy: Σ probability}, "present": {enemy: buys where it was an enemy}}
+        attr = {}
         if self.attr is not None and self.attr.height:
             for scope, rows in (("nb", nb), ("pool", allrows)):
-                a = self.attr.join(rows.select("match_id", "account_id"), on=["match_id", "account_id"])
+                a = self.attr.join(rows.select("match_id", "account_id", "enemy_hero_ids"),
+                                   on=["match_id", "account_id"])
                 d = attr.setdefault(scope, {})
-                for item, targets in a.select("item_id", "targets").iter_rows():
-                    e = d.setdefault(item, {"n": 0, "p": {}})
+                for item, targets, enemies in a.select("item_id", "targets", "enemy_hero_ids").iter_rows():
+                    e = d.setdefault(item, {"n": 0, "p": {}, "present": {}})
                     e["n"] += 1
+                    for h in set(enemies or []) & set(q.enemies):
+                        e["present"][h] = e["present"].get(h, 0) + 1
                     for t in targets or []:
                         if t["hero_id"] in q.enemies:
                             e["p"][t["hero_id"]] = e["p"].get(t["hero_id"], 0.0) + t["probability"]
+
+        def attr_scores(e: dict) -> list[dict]:
+            """Per queried enemy: mean probability over the attributed buys whose match had that enemy
+            (mean(prob | enemy present)), not over all buys of the item; sorted by score."""
+            sc = [{"hero": self.hname(h), "hero_id": h, "score": round(e["p"].get(h, 0.0) / npres, 3),
+                   "n_present": npres, "n_attr": e["n"]} for h, npres in e["present"].items()]
+            return sorted(sc, key=lambda x: (-x["score"], -x["n_present"]))
+
+        def attr_ok(e: dict) -> list[dict]:
+            """Targets that clear [attr]: item n ≥ ATTR_MIN_N, enemy present in ≥ ATTR_MIN_PRESENT of them and
+            conditional mean ≥ ATTR_MIN_SCORE. Empty → the scope is thin."""
+            if e["n"] < C.ATTR_MIN_N:
+                return []
+            return [x for x in attr_scores(e) if x["n_present"] >= C.ATTR_MIN_PRESENT and x["score"] >= C.ATTR_MIN_SCORE]
         out = []
         reactive = [k for k, v in self.tax.items() if v["is_reactive_counter"]]
         sel = nbt.filter((pl.col("lift") >= C.LIFT_MIN) & (pl.col("pick") >= 0.15) & (pl.col("n") >= 2)
@@ -250,17 +268,23 @@ class Engine:
                 s_ = max([v.get(b, 0) for b in tx["counter_buckets"] if b in C.THREAT_AXES] or [0])
                 scored.append((s_ + (0.2 if h in q.fed else 0.0), h))
             prior_targets = [f"{self.hname(h)} ({s_:.2f})" for s_, h in sorted(scored, reverse=True)[:2] if s_ >= 0.5]
-            hit = next(((sc, attr[sc][r["item_id"]]) for sc in ("nb", "pool") if r["item_id"] in attr.get(sc, {})), None)
-            scope, tn, attr_targets, top = None, 0, [], 0.0
+            # neighbourhood first; fall back to the hero pool whenever the neighbourhood is thin (n < ATTR_MIN_N or
+            # no queried enemy clears the conditional score), not only when it has no attributions at all
+            scopes = [(sc, attr[sc][r["item_id"]]) for sc in ("nb", "pool") if r["item_id"] in attr.get(sc, {})]
+            hit = next(((sc, e, ok) for sc, e in scopes if (ok := attr_ok(e))), None)
+            if hit is None and scopes:                   # nothing clears: report the widest scope in --json
+                sc, e = scopes[-1]
+                hit = (sc, e, [])
+            scope, tn, attr_targets, detail, top = None, 0, [], [], 0.0
             if hit:
-                scope, e = hit
+                scope, e, ok = hit
                 tn = e["n"]
-                tg = sorted(e["p"].items(), key=lambda kv: -kv[1])[:3]  # mean probability over the n attributed buys
-                attr_targets = [f"{self.hname(h)} ({p / tn:.2f})" for h, p in tg]
-                top = tg[0][1] / tn if tg else 0.0
-            # [attr n=X] replaces [prior] only when the attributions are not thin: ≥ ATTR_MIN_N buys and a queried
-            # enemy with mean probability ≥ ATTR_MIN_SCORE; thin ones stay in --json (attributed_targets)
-            if attr_targets and tn >= C.ATTR_MIN_N and top >= C.ATTR_MIN_SCORE:
+                detail = attr_scores(e)
+                shown = (ok or detail)[:3]
+                attr_targets = [f"{x['hero']} ({x['score']:.2f}, {x['n_present']}/{tn})" for x in shown]
+                top = ok[0]["score"] if ok else (detail[0]["score"] if detail else 0.0)
+            # [attr n=X] replaces [prior] only when a scope clears attr_ok; thin ones stay in --json
+            if hit and hit[2]:
                 tsrc, targets, tlabel = "attributed", attr_targets, f"[attr n={tn}]"
             else:
                 tsrc, targets, tlabel = "prior", prior_targets, "[prior]" if prior_targets else "-"
@@ -281,7 +305,7 @@ class Engine:
                    "delay_min": round(dmax, 1) if dc else None, "targets": targets, "target_source": tsrc,
                    "attributed_n": tn, "attributed_scope": scope, "target_label": tlabel,
                    "prior_targets": prior_targets, "attributed_targets": attr_targets,
-                   "attributed_top_score": round(top, 3),
+                   "attributed_top_score": round(top, 3), "attributed_target_detail": detail,
                    "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": [],
                    "late_game_alts": [], "substitutes_rejected": []}
             if q.noob_mode and g is not None and g > 0:
