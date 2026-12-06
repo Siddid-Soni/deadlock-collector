@@ -352,11 +352,33 @@ class Engine:
                         "note": "", "delayed_core": None})
         return out
 
-    def playstyle(self, nb: pl.DataFrame, q: Query) -> list[dict]:
+    SPATIAL = ("isolation_rate", "engage_range_m", "entry_delay_s", "flank_angle_deg")
+
+    def replay_neighbourhood(self, allrows: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
+        """Section 4 spatial metrics: top PLAY_REPLAY_K most similar *replayed* high-EQS rows of this hero (Sim ≥
+        PLAY_REPLAY_MIN_SIM), Tier-1 only unless fewer than PLAY_REPLAY_MIN_T1 Tier-1 replays clear the floor, then
+        Tier-2 replays join. Independent of the Stage-1+2 top-K, which rarely contains more than a few replays."""
+        spatial = (self.play.filter((pl.col("phase") == "all") & pl.col("isolation_rate").is_not_null())
+                   .select("match_id", "account_id").unique())
+        cand = (allrows.filter((pl.col("eqs_source") == "stage2") & (pl.col("eqs") >= C.GOOD_EQS)
+                               & (pl.col("sim") >= C.PLAY_REPLAY_MIN_SIM))
+                .join(spatial, on=["match_id", "account_id"]).sort("sim", descending=True))
+        t1 = cand.filter(pl.col("pool_tier") == "tier1_strict")
+        fallback = t1.height < C.PLAY_REPLAY_MIN_T1
+        rnb = (cand if fallback else t1).head(C.PLAY_REPLAY_K).with_columns(w=pl.col("sim") * pl.col("eqs"))
+        meta = {"scope": "replayed high-EQS", "n": rnb.height, "k": C.PLAY_REPLAY_K, "min_sim": C.PLAY_REPLAY_MIN_SIM,
+                "mean_sim": round(float(rnb["sim"].mean()), 3) if rnb.height else None,
+                "tier1_candidates": t1.height, "candidates": cand.height, "tier2_fallback": fallback,
+                "n_tier2": int((rnb["pool_tier"] == "tier2_fallback").sum())}
+        return rnb, meta
+
+    def playstyle(self, nb: pl.DataFrame, q: Query, allrows: pl.DataFrame | None = None) -> tuple[list[dict], dict]:
         if self.play is None:
-            return []
+            return [], {}
         allp = self.play.filter((pl.col("hero_id") == q.hero) & (pl.col("phase") == "all") & pl.col("pool_tier").is_not_null())
         nbp = allp.join(nb.select("match_id", "account_id", "w"), on=["match_id", "account_id"])
+        rnb, rmeta = self.replay_neighbourhood(allrows) if allrows is not None else (nb, {"scope": "combined top-K"})
+        rnbp = allp.join(rnb.select("match_id", "account_id", "w"), on=["match_id", "account_id"])
         rows = []
         metrics = [("spend15_weapon_ratio", "weapon share of 15m spend"), ("spend15_vitality_ratio", "vitality share"),
                    ("spend15_spirit_ratio", "spirit share"), ("isolation_rate", "isolation rate (>40 m)"),
@@ -365,24 +387,26 @@ class Engine:
         for col, label in metrics:
             if col not in allp.columns:
                 continue
-            a = nbp.filter(pl.col(col).is_not_null())
+            replay = col in self.SPATIAL
+            a = (rnbp if replay else nbp).filter(pl.col(col).is_not_null())
             b = allp[col].drop_nulls()
+            scope = "replay" if replay else "combined"
             if a.height < 3 or b.len() < 5:
                 rows.append({"metric": label, "nb": None, "base": round(float(b.mean()), 2) if b.len() else None,
-                             "delta": None, "n_nb": a.height})
+                             "delta": None, "n_nb": a.height, "scope": scope})
                 continue
             nv = float(np.average(a[col].to_numpy(), weights=a["w"].to_numpy()))
             bv = float(b.mean())
             rows.append({"metric": label, "nb": round(nv, 2), "base": round(bv, 2), "delta": round(nv - bv, 2),
-                         "n_nb": a.height})
+                         "n_nb": a.height, "scope": scope})
         fm_nb = nbp.filter(pl.col("first_maxed_ability").is_not_null())["first_maxed_ability"]
         fm_b = allp.filter(pl.col("first_maxed_ability").is_not_null())["first_maxed_ability"]
         if fm_nb.len() and fm_b.len():
             mn, mb = fm_nb.mode()[0], fm_b.mode()[0]
             rows.append({"metric": "first-maxed ability", "nb": f"{io.item_name(mn)} ({(fm_nb == mn).mean() * 100:.0f}%)",
                          "base": f"{io.item_name(mb)} ({(fm_b == mb).mean() * 100:.0f}%)",
-                         "delta": "shift" if mn != mb else "same", "n_nb": fm_nb.len()})
-        return rows
+                         "delta": "shift" if mn != mb else "same", "n_nb": fm_nb.len(), "scope": "combined"})
+        return rows, rmeta
 
     # ── engage / avoid ───────────────────────────────────────────────────────────────────────────────────────
     def s2_encounters(self, q: Query) -> pl.DataFrame | None:
@@ -446,17 +470,25 @@ class Engine:
             tr_lo, tr_hi = dT <= -C.S2_D and zT <= -C.S2_Z, dT >= C.S2_D and zT >= C.S2_Z
             cell |= {"trade_eff": round(m, 2), "delta": round(m - base["trade_eff"], 2), "d": round(dT, 2),
                      "z": round(zT, 2), "wte": round(float(f["won"].mean()), 2)}
+        nf, nw = f.height, x.height
         if tr_lo:
-            light, tag = "RED", "loses trades"
+            light, tag, cn, basis = "RED", "loses trades", nf, "fights"
         elif eng_lo:
-            light, tag = ("AMBER", "selective") if tr_hi else ("RED", "walks away")
+            light, tag, cn, basis = (("AMBER", "selective", min(nw, nf), "windows+fights") if tr_hi
+                                     else ("RED", "walks away", nw, "windows"))
         elif tr_hi:
-            light, tag = "GREEN", "wins trades"
+            light, tag, cn, basis = "GREEN", "wins trades", nf, "fights"
         elif eng_hi and cell["trade_eff"] is not None:
-            light, tag = "GREEN", "takes fights"
+            light, tag, cn, basis = "GREEN", "takes fights", nw, "windows"
         else:
-            light, tag = "AMBER", ""
-        cell |= {"light": light, "tag": tag,
+            light, tag, cn, basis = "AMBER", "", nw, "windows"
+        # confidence floor: ENGAGE/AVOID needs ≥ S2_CONF_N of its own unit, else it is shown as CAREFUL leaning X
+        conf = "high" if cn >= C.S2_CONF_N else "low"
+        leans = None
+        if conf == "low" and light in ("RED", "GREEN"):
+            leans, light = light, "AMBER"
+        cell |= {"light": light, "tag": tag, "leans": leans, "confidence": conf, "confidence_n": cn,
+                 "confidence_basis": basis,
                  "by_phase": {ph: {"n_win": y.height, "eng": round(float(y["engaged"].mean()), 2),
                                    "n_fight": int(y["fight"].sum()),
                                    "trade_eff": round(float(y.filter(pl.col("fight"))["trade_eff_10s"].mean()), 2)
@@ -553,10 +585,11 @@ class Engine:
         allrows = meta.pop("_all")
         items, delayed = self.counter_items(nb, allrows, q)
         ea, ea_base = self.traffic_light(q, allrows)
+        play, play_meta = self.playstyle(nb, q, allrows)
         return {"query": {"hero": self.hname(q.hero), "enemies": [self.hname(h) for h in q.enemies],
                           "lane": [self.hname(h) for h in q.lane],
                           "fed": {self.hname(h): [self.iname(i) for i in v] for h, v in q.fed.items()},
                           "state": q.state, "noob_mode": q.noob_mode, "k": q.k},
                 "meta": meta, "receipts": self.receipts(nb, q), "counter_items": items, "delayed_core": delayed,
-                "unusual": self.unusual(nb, q), "playstyle": self.playstyle(nb, q),
+                "unusual": self.unusual(nb, q), "playstyle": play, "playstyle_replay_nb": play_meta,
                 "engage_avoid": ea, "engage_baseline": ea_base}

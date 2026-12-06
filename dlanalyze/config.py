@@ -108,6 +108,13 @@ S2_BUCKETS = {"1v1": ("1v1",), "group": ("2v1_adv", "teamfight")}   # 1v2_disadv
 S2_MIN_N = 5
 S2_D = 0.25                  # |d| needed to leave CAREFUL …
 S2_Z = 1.0                   # … and |z| (≈ 1 SE) so tiny samples stay CAREFUL
+S2_CONF_N = 15               # full-confidence ENGAGE/AVOID needs ≥ 15 of the verdict's own unit (fights for trade
+                             # verdicts, windows for Eng% verdicts); S2_MIN_N ≤ n < 15 → CAREFUL · leans X (low n)
+# Section 4 spatial playstyle metrics: dedicated neighbourhood of replayed high-EQS matches (Stage-1 top-K rarely
+# has replays); Tier-2 replays join only if < PLAY_REPLAY_MIN_T1 Tier-1 replays clear the Sim floor
+PLAY_REPLAY_K = 10
+PLAY_REPLAY_MIN_SIM = 0.65
+PLAY_REPLAY_MIN_T1 = 5
 
 
 def ensure_dirs() -> None:

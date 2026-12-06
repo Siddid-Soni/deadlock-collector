@@ -81,6 +81,17 @@ def main(argv: list[str] | None = None) -> int:
         a = dp.parse_args(argv[1:])
         run_discover(a.out_dir, a.since, a.sample_dem, log)
         return 0
+    if argv and argv[0] == "prioritize":
+        from .priority import DEFAULT_A, DEFAULT_B, prioritize
+        pp = argparse.ArgumentParser(prog="collect.py prioritize",
+                                     description="re-order the remaining salted Stage 2 queue around a hero pool")
+        pp.add_argument("--out-dir", type=Path, default=Path("./data"))
+        pp.add_argument("--tier-a", default=DEFAULT_A, help=f"priority-1 heroes (default {DEFAULT_A!r})")
+        pp.add_argument("--tier-b", default=DEFAULT_B, help=f"priority-2 heroes (default {DEFAULT_B!r})")
+        pp.add_argument("--dry-run", action="store_true", help="print the breakdown, do not rewrite the shortlist")
+        a = pp.parse_args(argv[1:])
+        prioritize(a.out_dir, a.tier_a, a.tier_b, write=not a.dry_run)
+        return 0
     args = build_parser().parse_args(argv)
     return run(args)
 
@@ -162,11 +173,18 @@ def run(args) -> int:
                 if st.parsed or not st.attempted:
                     break
         else:
-            # Eternus-average lobbies first, then by PPS (still includes high-PPS losses / Ascendant+ pro lobbies after)
-            queue = shortlist.sort(["eternus_lobby", "top_pps"], descending=[True, True], nulls_last=True)
+            if "stage2_rank" in shortlist.columns:  # `collect.py prioritize` order; unranked rows last
+                queue = shortlist.sort(["stage2_rank", "priority"], nulls_last=True)
+                log(f"[stage2] following stage2_rank from `collect.py prioritize` "
+                    f"({int(shortlist['stage2_rank'].is_not_null().sum())} ranked)")
+            else:
+                # Eternus-average lobbies first, then by PPS (still includes high-PPS losses / Ascendant+ pro lobbies)
+                queue = shortlist.sort(["eternus_lobby", "top_pps"], descending=[True, True], nulls_last=True)
+            # replays already parsed by a dry run are indexed by dlanalyze too; don't fetch them twice
+            dry_ids = Sink(out / "dryrun/stage2").processed_ids() if (out / "dryrun/stage2").exists() else set()
             st = run_stage2(shortlist=queue, players=players, sink=sink, workers=args.workers,
                             max_demos=args.max_demos, ctx_factory=ctx_factory, retry_failed=args.retry_failed,
-                            log=log, replay_interval=args.replay_interval)
+                            log=log, replay_interval=args.replay_interval, skip_ids=dry_ids)
             tmp_dirs |= st.tmp_dirs
             parsed, failed = st.parsed, st.failed
     finally:

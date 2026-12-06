@@ -17,6 +17,7 @@ from dlanalyze import io
 from dlanalyze.decision import Engine, Query
 
 LIGHT = {"GREEN": "[green]● ENGAGE[/]", "AMBER": "[yellow]● CAREFUL[/]", "RED": "[red]● AVOID[/]", None: "[dim]? n/a[/]"}
+LEAN = {"GREEN": "[green]ENGAGE[/]", "RED": "[red]AVOID[/]"}
 TLABEL = {"attributed": "[green]", "prior": "[dim]"}
 TAG = {C.SRC_S2: "[cyan]\\[S2][/]", C.SRC_S1: "[magenta]\\[S1][/]"}
 
@@ -114,12 +115,19 @@ def render(res: dict) -> None:
                   " / ".join(x for x in (r["note"], r["delayed_core"]) if x) or "-")
     con.print(t if res["unusual"] else "[dim]3 · Unusual play alerts: none in this neighbourhood[/]")
 
-    t = Table(title="4 · Playstyle shift (neighbourhood vs hero baseline)", header_style="bold")
-    for c in ("metric", "this matchup", "hero base", "Δ", "n"):
+    pm = res.get("playstyle_replay_nb") or {}
+    rhdr = (f"spatial rows: {pm['n']} replayed high-EQS matches (Sim ≥ {pm['min_sim']}, top {pm['k']}, mean Sim "
+            f"{pm['mean_sim'] if pm['mean_sim'] is not None else '-'}"
+            f"{', Tier-2 fallback ' + str(pm['n_tier2']) + ' T2' if pm['tier2_fallback'] else ', Tier-1'})"
+            if "n" in pm else "spatial rows: combined top-K")
+    t = Table(title=f"4 · Playstyle shift (neighbourhood vs hero baseline)  —  spend/ability rows: combined top-"
+                    f"{m['neighbourhood']} · {rhdr}", header_style="bold")
+    for c in ("metric", "this matchup", "hero base", "Δ", "n", "scope"):
         t.add_column(c)
     for r in res["playstyle"]:
         t.add_row(r["metric"], str(r["nb"] if r["nb"] is not None else "-"), str(r["base"] if r["base"] is not None else "-"),
-                  str(r["delta"] if r["delta"] is not None else "insufficient telemetry"), str(r["n_nb"]))
+                  str(r["delta"] if r["delta"] is not None else "insufficient telemetry"), str(r["n_nb"]),
+                  r.get("scope", "-"))
     con.print(t)
 
     base = res.get("engage_baseline") or {}
@@ -138,10 +146,13 @@ def render(res: dict) -> None:
         if c.get("light") is None:
             return f"[dim]{TAG[C.SRC_S2]} {c['n_win']} windows < {C.S2_MIN_N}[/]"
         tag = f" [bold]{c['tag']}[/]" if c["tag"] else ""
+        lean = c.get("leans")
+        verdict = (f"{LIGHT['AMBER']} · leans {LEAN[lean]} [bold](low n)[/]" if lean else
+                   f"{LIGHT[c['light']]}" + (" [dim](low n)[/]" if c.get("confidence") == "low" else ""))
         eng = f"Eng {c['eng']:.0%} ({c['eng_delta'] * 100:+.0f}pp, n{c['n_win']})"
         tr = (f"trade {c['trade_eff']:.2f} ({c['delta']:+.2f}, WTE {c['wte']:.0%}, n{c['n_fight']})"
               if c["trade_eff"] is not None else f"[dim]trade n{c['n_fight']} < {C.S2_MIN_N}[/]")
-        return f"{TAG[C.SRC_S2]} {LIGHT[c['light']]}{tag} · {eng} · {tr}"
+        return f"{TAG[C.SRC_S2]} {verdict}{tag} · {eng} · {tr}"
 
     for r in res["engage_avoid"]:
         o = r["overall"]
@@ -157,7 +168,9 @@ def render(res: dict) -> None:
               f"(no first-hit bias). Both are compared with the baseline above in the same bucket; a shift counts when "
               f"|d| ≥ {C.S2_D}σ AND ≥ {C.S2_Z:g} SE. AVOID = loses trades, or walks away (low Eng%, trade not "
               f"better); CAREFUL selective = low Eng% but wins the fights it takes; ENGAGE = wins trades, or takes "
-              f"more fights without trading worse. WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
+              f"more fights without trading worse. Full-confidence ENGAGE/AVOID needs n ≥ {C.S2_CONF_N} of the "
+              f"verdict's own unit (fights for trade verdicts, windows for Eng% verdicts); {C.S2_MIN_N} ≤ n < "
+              f"{C.S2_CONF_N} shows CAREFUL · leans X (low n) (--json confidence: low). WTE = survived 10 s and (kill or trade > 0.5). \\[S1] = "
               f"metadata-only EQS estimate (absolute 0.45/0.55 cutoffs). Flips need ≥{C.FLIP_MIN_S2} fights \\[S2] / "
               f"≥{C.FLIP_MIN_S1} matches \\[S1] per bucket, |Δ| ≥ {C.FLIP_MIN_DELTA} and a colour change.[/]")
 

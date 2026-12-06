@@ -469,9 +469,9 @@ def process_one(row: dict, ctx: MatchContext, client: PoliteClient, shm: Path | 
 
 def run_stage2(*, shortlist: pl.DataFrame, players: pl.DataFrame, sink: Sink, workers: int, max_demos: int,
                ctx_factory: Callable[[dict], MatchContext], retry_failed: bool, log,
-               replay_interval: float = 1.0) -> Stage2Stats:
+               replay_interval: float = 1.0, skip_ids: set[int] | None = None) -> Stage2Stats:
     st = Stage2Stats()
-    done = sink.processed_ids()
+    done = sink.processed_ids() | (skip_ids or set())
     failed = sink.failed()
     if not retry_failed and failed.height:
         done |= set(failed.filter(~pl.col("retryable"))["match_id"].to_list())

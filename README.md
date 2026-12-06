@@ -12,6 +12,8 @@ uv run collect.py --max-demos 100 --workers 3        # full run; idempotent and 
 systemd-run --user --unit=dlcollect-stage2 --same-dir --collect -p StandardOutput=append:$PWD/data/stage2_run.log \
   -p StandardError=append:$PWD/data/stage2_run.log $(command -v uv) run collect.py --skip-stage1 --flush-every 5
 uv run collect.py --hero Haze --wide-patch           # hero focus, widened window
+uv run collect.py prioritize [--dry-run] [--tier-a "Victor,Deadman Danny"] [--tier-b "Shiv,Dynamo,Grey Talon,Holliday"]
+                                                     # re-order the remaining salted queue around a hero pool
 ```
 
 Flags: `--since` (default `2026-11-30T15:23:00Z`), `--wide-patch` (→ `2026-11-26T17:22:00Z`), `--hero` (id or
@@ -52,6 +54,15 @@ name), `--max-demos` (100), `--workers` (3), `--out-dir` (`./data`), `--dry-run`
   high-PPS losses are included. Carries `demo_url` when a replay salt exists.
   The full Stage 2 run downloads Eternus-average lobbies (`eternus_lobby`) first, then the rest, each ordered by PPS.
 * Asset snapshots: `data/patch_assets/<client_version>/{items,heroes,modifiers,client_versions,steam_info_all,mod_flags}.json`.
+
+### Queue priority (`collect.py prioritize`)
+
+Adds `stage2_tier`/`stage2_rank` to `stage1_shortlist.parquet` (atomic rewrite, no rows dropped). Ranked rows are the
+salted matches not yet in `data/stage2` ∪ `data/dryrun/stage2` (and not permanently failed): 1 = Eternus lobby
+(avg badge ≥ 111) with a `--tier-a` hero, 2 = Eternus lobby with a `--tier-b` hero, 3 = other Eternus lobbies,
+4 = salted lobbies < 111 with pool heroes first. Within tiers 1, 2 and the pool part of tier 4 the key is the best PPS
+of the qualifying pool heroes in that match, else the lobby's top PPS. A full run follows `stage2_rank` whenever the
+column exists, and skips matches a dry run already parsed.
 
 ## Stage 2 → `data/stage2/<table>/client_version=<cv>/part-*.parquet` (ZSTD-12, compacted per partition)
 
@@ -145,6 +156,12 @@ Rules enforced in `dlanalyze/io.py`:
   The second is used only when Tier 1 has fewer than `--min-matches` rows with Sim ≥ 0.70, or its top-K mean
   Sim < 0.70.
 * Wins and losses are never used.
+* Section 5 confidence floor: `[S2]` cells show numbers from n ≥ 5, but a full-confidence ENGAGE/AVOID needs n ≥ 15
+  of the verdict's own unit (fights for trade verdicts, windows for Eng% verdicts). Below that the cell reads
+  `CAREFUL · leans AVOID (low n)` (`--json`: `light: AMBER`, `leans`, `confidence: low`, `confidence_n`, `confidence_basis`).
+* Section 4 spatial metrics (isolation, engage range, entry delay, flank angle) use their own neighbourhood: the top 10
+  most similar *replayed* high-EQS (EQS ≥ 0.5) rows with Sim ≥ 0.65, Tier-1 only unless fewer than 5 Tier-1 replays
+  clear that floor. Spend ratios and first-maxed ability keep the combined top-K. `--json`: `playstyle_replay_nb`.
 
 Verified units (dry-run replay):
 
