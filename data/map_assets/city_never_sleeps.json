@@ -1,8 +1,8 @@
 {
- "_doc": "City Never Sleeps zone geometry in Source 2 units (1 m = 39.37 u). Team 0 spawns at y\u2248-10100, team 1 at y\u2248+10300; the map is point-symmetric about (0,0). Lanes: assigned_lane 1 = York (yellow zipline, x\u2248-7300), 4 = Broadway (blue, x\u22480), 6 = Greenwich (green, x\u2248+7300).",
+ "_doc": "City Never Sleeps zone geometry in Source 2 units (1 m = 39.37 u). Team 0 spawns at y≈-10100, team 1 at y≈+10300; the map is point-symmetric about (0,0). Lanes: assigned_lane 1 = York (yellow zipline, x≈-7300), 4 = Broadway (blue, x≈0), 6 = Greenwich (green, x≈+7300).",
  "_provenance": {
   "source": "api.deadlock-api.com/v1/assets/map (fetched 2026-12-06; map radius 10752). Entity positions (rifts, bridge buffs, urn, shops, sentries, camps) are world coordinates. objective_positions are minimap-relative: x = left*21504-10752, y = 10752-top*21504, then shifted by (+1075, -1075) to the replay frame.",
-  "objective_offset_fit": "Every team0/team1 objective pair (patrons, guardians, walkers) sums to (-2150\u00b160, +2150\u00b140) in the raw frame, i.e. a constant (-1075, +1075) offset; entity positions are exactly point-symmetric about (0,0). Empirical check on 151 non-hero-killer deaths in 121 landed Stage 2 replays: 53.0% lie within 30 m of an enemy Guardian/Walker after the correction vs 7.3% uncorrected (free grid search best: 53.6% at (-975, +750)).",
+  "objective_offset_fit": "Every team0/team1 objective pair (patrons, guardians, walkers) sums to (-2150±60, +2150±40) in the raw frame, i.e. a constant (-1075, +1075) offset; entity positions are exactly point-symmetric about (0,0). Empirical check on 151 non-hero-killer deaths in 121 landed Stage 2 replays: 53.0% lie within 30 m of an enemy Guardian/Walker after the correction vs 7.3% uncorrected (free grid search best: 53.6% at (-975, +750)).",
   "lanes": "Stage 1 assigned_lane x Stage 2 laning positions (t 120-420 s): lane 1 median x -7496/-7044 (team 0/1), lane 4 -4/16, lane 6 7001/7362.",
   "spawns": "median state_1hz position at t <= 3 s",
   "midboss": "state_1hz positions after 15:00 within 500 u of (0,0) have median z -781 (p10 -832) vs +384 at 1500-2500 u: the pit floor.",
@@ -797,22 +797,31 @@
   }
  ],
  "timers": {
-  "_source": "spawn / respawn in seconds as specified for the late-2026 City Never Sleeps patch (not observable from stored replay tables)",
+  "_source": "spawn / respawn in seconds, post Nov 29/30 2026 patch (user-specified; not observable from stored replay tables)",
   "small_haunts": {
    "first_spawn_s": 120,
    "respawn_s": 85
   },
+  "crates": {
+   "first_spawn_s": 180,
+   "respawn_s": 165,
+   "_note": "reduced from 180 s"
+  },
   "tough_crates": {
    "first_spawn_s": 180,
-   "respawn_s": 180
+   "respawn_s": 165,
+   "_note": "reduced from 180 s"
   },
   "buff_containers": {
    "first_spawn_s": 180,
-   "respawn_s": 180
+   "respawn_s": 165,
+   "_note": "reduced from 180 s"
   },
   "medium_haunts": {
    "first_spawn_s": 300,
-   "respawn_s": 290
+   "respawn_s": 280,
+   "bounty": 85,
+   "_note": "reduced from 290 s"
   },
   "bridge_buffs": {
    "first_spawn_s": 300,
@@ -820,7 +829,8 @@
   },
   "large_haunts": {
    "first_spawn_s": 480,
-   "respawn_s": 335
+   "respawn_s": 320,
+   "_note": "Large/Hard haunts; reduced from 335 s"
   },
   "sinners_sacrifice": {
    "first_spawn_s": 480,
