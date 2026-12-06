@@ -12,7 +12,8 @@ to data/). Benchmarks come from data/analysis (run `uv run analyze.py all` first
                           out-of-combat lane time after 10 m with 2+ teammates within 30 / 45 m (3-way wave split);
 * 4.8k timing           — when the first W/V/S category crossed 4,800 vs the matchup neighbourhood's primary spike;
 * counter windows       — the Section 2 counters for the enemy comp: bought on time, late, or missed;
-* fights                — 10 s trade efficiency (all / open map / objective zones), isolated deaths.
+* fights                — 10 s trade efficiency (all / open map / objective zones), isolated deaths;
+* diagnosis             — dlanalyze/diagnose.py autopsy (outcome class + ranked root causes); --no-diagnose skips it.
 """
 from __future__ import annotations
 
@@ -391,6 +392,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pos", choices=("core", "utility"), help="benchmark bucket (default: from 15 m team rank)")
     ap.add_argument("--cv", type=int, default=None, help="client version for item/modifier ids (default: latest)")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-diagnose", action="store_true", help="skip the loss / low-EQS autopsy")
     a = ap.parse_args(argv)
     hero = io.resolve_hero(a.hero)
     if a.replay:
@@ -400,10 +402,16 @@ def main(argv=None) -> int:
     else:
         fr = frames_from_lake(a.match_id)
     d = diff(fr, hero, a.pos)
+    if not a.no_diagnose:
+        from dlanalyze import diagnose as D
+        d["diagnosis"] = D.diagnose_frames(fr, hero, match_id=d["match_id"])
     if a.json:
         print(json.dumps(d, indent=1, default=str, ensure_ascii=False))
     else:
         render(d)
+        if d.get("diagnosis"):
+            from dlanalyze import diagnose as D
+            D.render(d["diagnosis"])
     return 0
 
 
