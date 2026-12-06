@@ -362,3 +362,39 @@ prints the checks in one JSON screen.
   neighbourhood, counter windows (targeted or ≥ 35% neighbourhood pick; late = > median + 2 m; a same-bucket buy
   counts as covered), fight trade overall / open map / objective zones and isolated deaths against the hero's high-EQS
   players. Writes nothing.
+* **Respawn timers** in `city_never_sleeps.json` follow the Nov 29/30 patch: small haunts 2:00 / 85 s, crates /
+  tough crates / buff containers 3:00 / 165 s, medium haunts 5:00 / 280 s (bounty 85), large haunts 8:00 / 320 s,
+  Sinner's Sacrifice 8:00 / 300 s, Soul Urn 10:00 / 300 s.
+
+## Loss & low-performance diagnostics (`dlanalyze/diagnose.py`)
+
+EQS is Φ(z); the diagnostic bands are on the z scale: high = z ≥ +0.5 (EQS ≥ 0.691), low = z ≤ −0.5 (EQS ≤ 0.309).
+
+* `deaths.parquet` (built by `analyze.py all` / `diagnose-build`): every replay death with killer, `zone` (from the
+  victim's position 1 s before), `bad_zone` (enemy Walker, Mid-Boss, or Rift bridge while the victim's team leads),
+  `numbers` (latest encounter window ≤ 60 s before), nearest alive teammate, `rich_pct` (victim net worth vs the enemy
+  team's average; > 0 = Eat-the-Rich respawn penalty), team lead, `respawn_s`, `swing_90` (team net-worth diff
+  change over the next 90 s), the incoming-damage bucket and hard-CC seconds of the last 10 s (spirit hits ≤ 75 →
+  tick DoT, else burst; ≥ 3 CC seconds → hard_cc_lockdown), and `pre_ult_vs_ult`. `diag_players.parquet`: 3.2k unlock
+  time, 5/10 m net worth, early / outnumbered / bad-zone deaths.
+* **Section 6 · Pitfalls** (`query.py`, `--json failure_modes`): the 15–20 most similar low-EQS games vs the most
+  similar high-EQS games (Tier 1 when it fills the band). Missed counter gaps (reactive, ≥ 25% high-EQS pick, ≥ 15pp
+  lower or ≥ 4 m later in low-EQS games), trap buys (≥ 12pp more common in low-EQS games, n ≥ 4), 4.8k spike delay
+  and never-reached share, and on replayed games: outnumbered / bad-zone death share, 10 m net worth and 3.2k unlock,
+  entry delay and engages into an unspent enemy key ability. High-EQS losses report the share that were team diff.
+  Up to 5 bullets, nothing below 5 low-EQS games.
+* **`analyze.py diagnose --match-id N --hero H`** (also the tail of `self_diff.py`; replays not in `player_eqs` get a
+  Stage-1-formula EQS estimate, ρ ≈ 0.8 vs stored, and the winner from the Patron kill). Outcome class, first match
+  wins: `good_game_team_diff` (lost, z ≥ +0.5, ≥ 2 teammates z ≤ −0.5 or teammate mean < −0.35) > `lead_throw` (lost
+  after a ≥ +8% team lead at 15:00+; checks Eat-the-Rich deaths, Mid-Boss deaths while leading, Walker / Rift
+  overextension in the worst 120 s swing) > `personal_collapse` (z ≤ −0.5) > `outscaled_or_wrong_tempo` (other
+  losses); wins → `won`. Root causes are ranked against the 20 most similar high-EQS games of the hero over six
+  pillars — lane & Boon curve, counters vs what actually hurt (skipped / > 4 m late, off-target family, duplicated
+  team-redundant item, 4.8k delay), fight selection (deaths to Section-5 AVOID matchups, outnumbered, bad zones,
+  engages into unspent key abilities), farming & objectives (idle, 3-way crowding, Pos mismatch, objective damage /
+  absence), the two highest-impact deaths, lobby context (teammate z, enemy snowball and its lane) — top 5 by score.
+  Stage-1-only matches get the item / economy / lobby pillars.
+* **Post-mortem packets**: `--explain-export` writes a ~400-token job (`jobs/postmortem/`) for a harness subagent;
+  `diagnose --explain-ingest` accepts only answers whose `primary_cause` / `secondary_causes` are packet FACT ids or
+  the class, `turning_point_ts` is a packet timestamp, and `actionable_fix_next_game` cites a `[FACT id]` →
+  `postmortems.parquet`.

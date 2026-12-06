@@ -35,8 +35,9 @@ uv run collect.py prioritize --tier-a "Victor"  # reorder the Stage 2 queue arou
 uv run analyze.py all                           # taxonomy → items → telemetry → EQS → farming → attribution ingest
 uv run analyze.py status                        # progress, ETA and attribution backlog
 uv run analyze.py validate                      # 4.8k spend / fight zones / Boon / Pos / cooldown-rule checks
+uv run analyze.py diagnose --match-id <id> --hero Shiv [--explain-export]   # why this game was lost / low-EQS
 
-# Self-review of one game (local .dem or a landed match) vs high-EQS benchmarks
+# Self-review of one game (local .dem or a landed match) vs high-EQS benchmarks, ending with the autopsy
 uv run self_diff.py --replay ~/Downloads/<id>.dem --hero Dynamo
 
 # Query
