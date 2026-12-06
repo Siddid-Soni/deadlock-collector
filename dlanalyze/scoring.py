@@ -1,7 +1,9 @@
 """Engagement Quality Score (EQS, 0–1, 0.5 = hero-typical) per (match_id, account_id). Win/loss is never used.
 
 * Stage 2 EQS (replay telemetry): 35% trade efficiency (mean trade_eff_10s over ALL fights: fight_occurred, i.e.
-  pro- or enemy-initiated, so ambushes count), 25% survival discipline (1 − share of engaged encounters that end in own death ≤ 10 s, with disadvantaged fights doubled),
+  pro- or enemy-initiated, so ambushes count), 25% survival discipline (1 − every death in combat_events, ×2 when the
+  victim's latest encounter window in the prior 60 s was 1v2_disadv, ÷ number of fights, shrunk toward the
+  population rate with a 20-fight prior),
   25% damage/min + kill participation, 15% objective damage/min + souls/min. Each part is z-scored within hero
   (population z when a hero has < 5 telemetry players), the weighted sum is re-standardised and mapped through Φ.
 * Stage 1 EQS (all matches): Φ(z within hero of the mean z of souls/min, hero dmg/min, objective dmg/min, KP and
@@ -18,6 +20,9 @@ import polars as pl
 from . import config as C
 from . import io
 from . import taxonomy as T
+
+SURVIVAL_LOOKBACK_S = 60.0   # a death inherits the numbers context of the victim's latest window in the prior 60 s
+SURVIVAL_PRIOR_FIGHTS = 20   # shrinkage prior (median player has ~39 fights)
 
 OUT = C.ANALYSIS / "player_eqs.parquet"
 
@@ -69,17 +74,33 @@ def run(log=print) -> dict:
     enc_path = C.ANALYSIS / "encounters.parquet"
     if enc_path.exists():
         allenc = pl.read_parquet(enc_path)
-        enc = allenc.filter(pl.col("engaged"))
-        e = enc.group_by("match_id", "account_id").agg(
-            survival=1 - (pl.col("died_10s").cast(pl.Float64)
-                          * pl.when(pl.col("numbers") == "1v2_disadv").then(2.0).otherwise(1.0)).sum()
-            / pl.len().cast(pl.Float64),
-            n_engaged=pl.len())
+        fc = "fight_occurred" if "fight_occurred" in allenc.columns else "engaged"
         # trade over ALL fights (pro- or enemy-initiated), so getting ambushed counts against the player
-        fights = allenc.filter(pl.col("fight_occurred") if "fight_occurred" in allenc.columns else pl.col("engaged"))
-        tr = fights.group_by("match_id", "account_id").agg(trade=pl.col("trade_eff_10s").mean(), n_fights=pl.len())
-        e = e.join(tr, on=["match_id", "account_id"], how="full", coalesce=True).with_columns(
-            pl.col("n_engaged").fill_null(0))
+        e = allenc.filter(pl.col(fc)).group_by("match_id", "account_id").agg(
+            trade=pl.col("trade_eff_10s").mean(), n_fights=pl.len(),
+            n_engaged=pl.col("engaged").sum().cast(pl.UInt32))
+        # survival from EVERY death in combat_events (hero or non-hero killer), each counted once. Encounter
+        # windows only catch ~1/3 of deaths (they open on first proximity; most deaths come later in the fight).
+        # A death is doubled when the victim's latest encounter window in the 60 s before it was 1v2_disadv
+        # (caught out / outnumbered). survival = 1 − (weighted deaths + rate·20) / (fights + 20).
+        ids = allenc["match_id"].unique().implode()
+        deaths = (io.stage2("combat_events").filter(pl.col("is_kill") & pl.col("match_id").is_in(ids))
+                  .select(pl.col("match_id").cast(pl.UInt64), account_id=pl.col("victim_id").cast(pl.UInt32),
+                          t=pl.col("t_sec").cast(pl.Float64)).sort("t"))
+        wins = allenc.select(pl.col("match_id").cast(pl.UInt64), pl.col("account_id").cast(pl.UInt32),
+                             t=pl.col("t_sec").cast(pl.Float64), win_numbers="numbers").sort("t")
+        dw = (deaths.join_asof(wins, on="t", by=["match_id", "account_id"], strategy="backward",
+                               tolerance=SURVIVAL_LOOKBACK_S, check_sortedness=False)
+              .group_by("match_id", "account_id").agg(
+                  deaths=pl.len().cast(pl.UInt32),
+                  w_deaths=pl.when(pl.col("win_numbers") == "1v2_disadv").then(2.0).otherwise(1.0).sum()))
+        e = e.join(dw, on=["match_id", "account_id"], how="left").with_columns(
+            pl.col("deaths").fill_null(0), pl.col("w_deaths").fill_null(0.0))
+        # shrink toward the population weighted-deaths-per-fight rate with a SURVIVAL_PRIOR_FIGHTS prior, so a
+        # player with 1 fight and 15 deaths cannot blow up the within-hero z-score
+        rate = float(e["w_deaths"].sum() / max(int(e["n_fights"].sum()), 1))
+        e = e.with_columns(survival=1 - (pl.col("w_deaths") + rate * SURVIVAL_PRIOR_FIGHTS)
+                           / (pl.col("n_fights") + SURVIVAL_PRIOR_FIGHTS)).drop("w_deaths")
         s2 = p.join(e, on=["match_id", "account_id"], how="inner")
         if s2.height:
             s2 = s2.with_columns(damage_kp=(pl.col("z_hero_dmg_pm") + pl.col("z_kill_participation")) / 2,
@@ -92,12 +113,12 @@ def run(log=print) -> dict:
             s2 = s2.with_columns(comp_z=((pl.col("comp") - pl.col("comp").mean()) / pl.col("comp").std())
                                  .fill_nan(0).fill_null(0))
             s2 = s2.with_columns(eqs_s2=_phi("comp_z")).select(
-                "match_id", "account_id", "trade", "survival", "n_engaged", "n_fights", "eqs_s2")
+                "match_id", "account_id", "trade", "survival", "n_engaged", "n_fights", "deaths", "eqs_s2")
             p = p.join(s2, on=["match_id", "account_id"], how="left")
     for c in ("trade", "survival", "eqs_s2"):
         if c not in p.columns:
             p = p.with_columns(pl.lit(None, pl.Float64).alias(c))
-    for c in ("n_engaged", "n_fights"):
+    for c in ("n_engaged", "n_fights", "deaths"):
         if c not in p.columns:
             p = p.with_columns(pl.lit(None, pl.UInt32).alias(c))
     p = p.with_columns(eqs=pl.coalesce("eqs_s2", "eqs_s1"),

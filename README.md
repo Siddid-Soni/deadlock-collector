@@ -208,8 +208,10 @@ EQS (`player_eqs.parquet`, 0–1, where 0.5 = typical for the hero):
 
 * Stage 2 rows use `Φ(z(0.35·trade + 0.25·survival + 0.25·(dmg/min + KP) + 0.15·(obj dmg/min + souls/min)))`,
   with each part z-scored within the hero. `trade` = mean `trade_eff_10s` over ALL fights (`fight_occurred`,
-  pro- or enemy-initiated, so getting ambushed counts; `n_fights`). `survival` still uses `engaged` encounters
-  (`n_engaged`).
+  pro- or enemy-initiated, so getting ambushed counts; `n_fights`). `survival` = 1 − weighted deaths per fight: every
+  death in `combat_events` counts once (`deaths`), doubled when the victim's latest encounter window in the prior
+  60 s was `1v2_disadv`, shrunk toward the population rate with a 20-fight prior. Encounter windows alone catch only
+  ~1/3 of deaths.
 * Other rows use Stage 1: `Φ(` PPS standardised within the hero `)`.
 * `game_state_10m/15m`: ahead / even / behind is ±10% vs the match median. Net worth comes from Stage 2; Stage 1
   uses owned-item value as a proxy.
@@ -280,7 +282,7 @@ It prints five sections:
      high → CAREFUL *selective*; Eng% low otherwise → AVOID *walks away*; trade high → ENGAGE *wins trades*; Eng%
      high with trade known and not low → ENGAGE *takes fights*; else CAREFUL. `--json`: `1v1` / `group` cells with
      `n_win, eng, eng_delta, eng_d, eng_z, n_fight, trade_eff, delta, d, z, wte, light, tag, by_phase`, plus
-     `engage_baseline`. Stage 2 EQS trade and the attribution packets' trade shift also use all fights; `engaged` is kept for Eng% and survival.
+     `engage_baseline`. Stage 2 EQS trade and the attribution packets' trade shift also use all fights; EQS survival uses every death; `engaged` is kept for Eng%.
    * `[S1] overall` = mean EQS vs that enemy with absolute 0.45/0.55 cutoffs. It is the fallback when `[S2]` is thin.
    * Item-spike flips need the sample floors (`[S2]` ≥ 8 fights (unbiased), `[S1]` ≥ 15 matches, in BOTH the pre-
      and post-item buckets), an effect size `|Δ| ≥ 0.08`, and a colour change. Anything else is shown dimmed as
