@@ -251,14 +251,16 @@ class Engine:
                 scored.append((s_ + (0.2 if h in q.fed else 0.0), h))
             prior_targets = [f"{self.hname(h)} ({s_:.2f})" for s_, h in sorted(scored, reverse=True)[:2] if s_ >= 0.5]
             hit = next(((sc, attr[sc][r["item_id"]]) for sc in ("nb", "pool") if r["item_id"] in attr.get(sc, {})), None)
-            scope, tn, attr_targets = None, 0, []
+            scope, tn, attr_targets, top = None, 0, [], 0.0
             if hit:
                 scope, e = hit
                 tn = e["n"]
                 tg = sorted(e["p"].items(), key=lambda kv: -kv[1])[:3]  # mean probability over the n attributed buys
                 attr_targets = [f"{self.hname(h)} ({p / tn:.2f})" for h, p in tg]
-            # the readout is [attr n=X] only when the attributions name at least one queried enemy, else [prior]
-            if attr_targets:
+                top = tg[0][1] / tn if tg else 0.0
+            # [attr n=X] replaces [prior] only when the attributions are not thin: ≥ ATTR_MIN_N buys and a queried
+            # enemy with mean probability ≥ ATTR_MIN_SCORE; thin ones stay in --json (attributed_targets)
+            if attr_targets and tn >= C.ATTR_MIN_N and top >= C.ATTR_MIN_SCORE:
                 tsrc, targets, tlabel = "attributed", attr_targets, f"[attr n={tn}]"
             else:
                 tsrc, targets, tlabel = "prior", prior_targets, "[prior]" if prior_targets else "-"
@@ -279,6 +281,7 @@ class Engine:
                    "delay_min": round(dmax, 1) if dc else None, "targets": targets, "target_source": tsrc,
                    "attributed_n": tn, "attributed_scope": scope, "target_label": tlabel,
                    "prior_targets": prior_targets, "attributed_targets": attr_targets,
+                   "attributed_top_score": round(top, 3),
                    "eqs_gain": round(g, 3) if g is not None else None, "eqs_gain_src": gsrc, "substitutes": [],
                    "late_game_alts": [], "substitutes_rejected": []}
             if q.noob_mode and g is not None and g > 0:

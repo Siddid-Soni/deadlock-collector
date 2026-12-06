@@ -1,7 +1,7 @@
 """Engagement Quality Score (EQS, 0–1, 0.5 = hero-typical) per (match_id, account_id). Win/loss is never used.
 
-* Stage 2 EQS (replay telemetry): 35% trade efficiency (mean trade_eff_10s over engaged encounters), 25% survival
-  discipline (1 − share of engaged encounters that end in own death ≤ 10 s, with disadvantaged fights doubled),
+* Stage 2 EQS (replay telemetry): 35% trade efficiency (mean trade_eff_10s over ALL fights: fight_occurred, i.e.
+  pro- or enemy-initiated, so ambushes count), 25% survival discipline (1 − share of engaged encounters that end in own death ≤ 10 s, with disadvantaged fights doubled),
   25% damage/min + kill participation, 15% objective damage/min + souls/min. Each part is z-scored within hero
   (population z when a hero has < 5 telemetry players), the weighted sum is re-standardised and mapped through Φ.
 * Stage 1 EQS (all matches): Φ(z within hero of the mean z of souls/min, hero dmg/min, objective dmg/min, KP and
@@ -68,13 +68,18 @@ def run(log=print) -> dict:
     # Stage 2 components
     enc_path = C.ANALYSIS / "encounters.parquet"
     if enc_path.exists():
-        enc = pl.read_parquet(enc_path).filter(pl.col("engaged"))
+        allenc = pl.read_parquet(enc_path)
+        enc = allenc.filter(pl.col("engaged"))
         e = enc.group_by("match_id", "account_id").agg(
-            trade=pl.col("trade_eff_10s").mean(),
             survival=1 - (pl.col("died_10s").cast(pl.Float64)
                           * pl.when(pl.col("numbers") == "1v2_disadv").then(2.0).otherwise(1.0)).sum()
             / pl.len().cast(pl.Float64),
             n_engaged=pl.len())
+        # trade over ALL fights (pro- or enemy-initiated), so getting ambushed counts against the player
+        fights = allenc.filter(pl.col("fight_occurred") if "fight_occurred" in allenc.columns else pl.col("engaged"))
+        tr = fights.group_by("match_id", "account_id").agg(trade=pl.col("trade_eff_10s").mean(), n_fights=pl.len())
+        e = e.join(tr, on=["match_id", "account_id"], how="full", coalesce=True).with_columns(
+            pl.col("n_engaged").fill_null(0))
         s2 = p.join(e, on=["match_id", "account_id"], how="inner")
         if s2.height:
             s2 = s2.with_columns(damage_kp=(pl.col("z_hero_dmg_pm") + pl.col("z_kill_participation")) / 2,
@@ -87,13 +92,14 @@ def run(log=print) -> dict:
             s2 = s2.with_columns(comp_z=((pl.col("comp") - pl.col("comp").mean()) / pl.col("comp").std())
                                  .fill_nan(0).fill_null(0))
             s2 = s2.with_columns(eqs_s2=_phi("comp_z")).select(
-                "match_id", "account_id", "trade", "survival", "n_engaged", "eqs_s2")
+                "match_id", "account_id", "trade", "survival", "n_engaged", "n_fights", "eqs_s2")
             p = p.join(s2, on=["match_id", "account_id"], how="left")
     for c in ("trade", "survival", "eqs_s2"):
         if c not in p.columns:
             p = p.with_columns(pl.lit(None, pl.Float64).alias(c))
-    if "n_engaged" not in p.columns:
-        p = p.with_columns(n_engaged=pl.lit(None, pl.UInt32))
+    for c in ("n_engaged", "n_fights"):
+        if c not in p.columns:
+            p = p.with_columns(pl.lit(None, pl.UInt32).alias(c))
     p = p.with_columns(eqs=pl.coalesce("eqs_s2", "eqs_s1"),
                        eqs_source=pl.when(pl.col("eqs_s2").is_not_null()).then(pl.lit("stage2"))
                        .otherwise(pl.lit("stage1")))

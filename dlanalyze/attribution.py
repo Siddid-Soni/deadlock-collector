@@ -236,12 +236,14 @@ class PacketBuilder:
                                    & ((pl.col("active_mod_flags") & C.HARD_CC_MASK) != 0)).height
             lines.append(f"HARD CC on buyer last 180 s: {cc} s")
             if self.enc is not None:
-                e = self.enc.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct) & pl.col("engaged"))
+                fc = "fight_occurred" if "fight_occurred" in self.enc.columns else "engaged"
+                e = self.enc.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct) & pl.col(fc))
                 pre = e.filter((pl.col("t_sec") >= t - 300) & (pl.col("t_sec") < t))
                 post = e.filter((pl.col("t_sec") > t) & (pl.col("t_sec") <= t + 300))
                 f = lambda d: (f"{d['trade_eff_10s'].mean():.2f} (n{d.height}, died {int(d['died_10s'].sum())})"
                                if d.height and d['trade_eff_10s'].drop_nulls().len() else f"- (n{d.height})")
-                lines.append(f"TRADE EFF engaged fights 5 min before → after buy: {f(pre)} → {f(post)}")
+                lines.append(f"TRADE EFF all fights (pro- or enemy-initiated) 5 min before → after buy: "
+                             f"{f(pre)} → {f(post)}")
         # core items the hero usually has by now that this player has not bought yet
         hn = self.norms.filter((pl.col("hero_id") == hero) & (pl.col("pick_rate") >= 0.4) & (pl.col("med_t") <= t + 120))
         mine = set(self.fb.filter((pl.col("match_id") == mid) & (pl.col("account_id") == acct)

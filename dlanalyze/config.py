@@ -98,6 +98,8 @@ EXEC_TAX_RANK = {"passive": 0, "simple_active": 1, "timing_critical_active": 2}
 # item-spike flip sample floors
 FLIP_MIN_S2 = 8              # Stage-2 telemetry: engaged encounters in BOTH the pre-item and post-item buckets
 FLIP_MIN_S1 = 15             # Stage-1 metadata: matches in the flipped (enemy-owns-item) bucket and its complement
+ATTR_MIN_N = 3              # [attr n=X] replaces [prior] only with ≥ 3 attributed buys …
+ATTR_MIN_SCORE = 0.25        # … whose top queried-enemy mean probability is ≥ 0.25
 FLIP_MIN_DELTA = 0.08       # |post − pre| (trade efficiency [S2] or EQS [S1]) needed to emit any flip
 SRC_S2, SRC_S1 = "stage2_telemetry", "stage1_estimate"
 # [S2] engage/avoid calibration: encounters of the hero's high-EQS players (eqs ≥ GOOD_EQS) vs one enemy, compared

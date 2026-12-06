@@ -106,7 +106,7 @@ reads one file and writes a JSON array. `ingest` validates every record:
 
 Invalid or missing taxonomy records fall back to a deterministic keyword heuristic (`source: "heuristic"`).
 Attribution is upserted on `(match_id, account_id, item_id, buy_time_s)`, and re-exports skip ingested keys.
-`--haiku-model/--sonnet-model` are the model labels written into the job names. Attribution defaults to `--stage2-only`: only buys from matches with replay telemetry (incoming damage by attacker/type, CC seconds, 5-min trade-efficiency shift around the buy), because Stage-1-only packets lack that evidence (~1,800 batches for little signal); `--include-stage1` widens it. `--hero a,b` restricts to heroes in your pool. Packets are ordered telemetry → unusual-for-hero → EQS → buy time, so any `--limit N` slice is the highest-value plays.
+`--haiku-model/--sonnet-model` are the model labels written into the job names. Attribution defaults to `--stage2-only`: only buys from matches with replay telemetry (incoming damage by attacker/type, CC seconds, 5-min trade-efficiency shift around the buy, over all fights, pro- or enemy-initiated), because Stage-1-only packets lack that evidence (~1,800 batches for little signal); `--include-stage1` widens it. `--hero a,b` restricts to heroes in your pool. Packets are ordered telemetry → unusual-for-hero → EQS → buy time, so any `--limit N` slice is the highest-value plays.
 
 **Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary` are overridable and are vocab-checked. A key that matches no name/class_name/id in `patch_assets/<cv>/items.json` (or matches a non-shop item) prints `WARNING taxonomy override key …` to stderr and is skipped. Current overrides: Ethereal Shift, Knockdown; the lockdown escape counters Extra Stamina (T1), Kinetic Dash (T2), Stamina Mastery (T3; class `upgrade_superior_stamina`, there is no "Superior Stamina" shop name) and Warp Stone (T3), all `is_reactive_counter: true` with `hard_cc_lockdown`; and pinned T1 reactive counters Rebuttal and Rusted Barrel.
 
@@ -196,7 +196,9 @@ An encounter (`encounters.parquet`) opens when:
 Each encounter carries:
 
 * `numbers`: allies and enemies within 30 m of A → `1v1` / `2v1_adv` / `1v2_disadv` / `teamfight` (≥ 2v2).
-* `engaged`: A damaged B within 5 s.
+* `engaged`: A damaged B within 5 s (A's willingness to engage, used for Eng% and EQS survival).
+* `enemy_engaged`: B damaged A within 5 s. `fight_occurred` = `engaged | enemy_engaged`. `initiator` = who landed the first A↔B hit
+  (`a` / `b`).
 * `trade_eff_10s` = out / (out + in) for A's hero damage over 10 s.
 * `died_10s`, `kill_10s`.
 * `soul_diff`: net-worth difference.
@@ -205,7 +207,9 @@ Each encounter carries:
 EQS (`player_eqs.parquet`, 0–1, where 0.5 = typical for the hero):
 
 * Stage 2 rows use `Φ(z(0.35·trade + 0.25·survival + 0.25·(dmg/min + KP) + 0.15·(obj dmg/min + souls/min)))`,
-  with each part z-scored within the hero.
+  with each part z-scored within the hero. `trade` = mean `trade_eff_10s` over ALL fights (`fight_occurred`,
+  pro- or enemy-initiated, so getting ambushed counts; `n_fights`). `survival` still uses `engaged` encounters
+  (`n_engaged`).
 * Other rows use Stage 1: `Φ(` PPS standardised within the hero `)`.
 * `game_state_10m/15m`: ahead / even / behind is ±10% vs the match median. Net worth comes from Stage 2; Stage 1
   uses owned-item value as a proxy.
@@ -248,9 +252,9 @@ It prints five sections:
    the median minute and targets tagged with their provenance: `[attr n=X]` is the mean probability over X
    harness-agent attributions of that item in the neighbourhood (the whole hero pool when the
    neighbourhood has none), and `[prior]` is the taxonomy bucket × enemy threat prior used when no attributed buy
-   exists. The terminal shows `[attr n=X]` only when the attributions name at least one queried enemy;
-   otherwise it shows `[prior]`. `--json`: `target_source` (the readout shown), `attributed_n`, `attributed_scope`
-   (`nb` | `pool`), `attributed_targets`, `prior_targets`. The table also gives the
+   exists. The terminal shows `[attr n=X]` only when the attributions are not thin: n ≥ 3 attributed buys AND
+   a queried enemy with mean probability ≥ 0.25 (`ATTR_MIN_N`, `ATTR_MIN_SCORE`); otherwise it shows `[prior]`. `--json`: `target_source` (the readout shown), `attributed_n`, `attributed_scope`
+   (`nb` | `pool`), `attributed_targets` (kept even when thin), `attributed_top_score`, `prior_targets`. The table also gives the
    delayed core item, the EQS gain (sim-weighted EQS of buyers − non-buyers), and noob drop-in substitutes. A
    drop-in must share a non-scaling counter bucket and have `sub.tier ≤ orig.tier`, a median buy minute within
    ±5 min of the original's, a strictly lower execution tax (passive/simple_active for timing_critical_active,
@@ -276,7 +280,7 @@ It prints five sections:
      high → CAREFUL *selective*; Eng% low otherwise → AVOID *walks away*; trade high → ENGAGE *wins trades*; Eng%
      high with trade known and not low → ENGAGE *takes fights*; else CAREFUL. `--json`: `1v1` / `group` cells with
      `n_win, eng, eng_delta, eng_d, eng_z, n_fight, trade_eff, delta, d, z, wte, light, tag, by_phase`, plus
-     `engage_baseline`. `engaged` keeps its old meaning, so Stage 2 EQS and the attribution packets are unchanged.
+     `engage_baseline`. Stage 2 EQS trade and the attribution packets' trade shift also use all fights; `engaged` is kept for Eng% and survival.
    * `[S1] overall` = mean EQS vs that enemy with absolute 0.45/0.55 cutoffs. It is the fallback when `[S2]` is thin.
    * Item-spike flips need the sample floors (`[S2]` ≥ 8 fights (unbiased), `[S1]` ≥ 15 matches, in BOTH the pre-
      and post-item buckets), an effect size `|Δ| ≥ 0.08`, and a colour change. Anything else is shown dimmed as
