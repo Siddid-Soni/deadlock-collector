@@ -83,6 +83,22 @@ column exists, and skips matches a dry run already parsed.
 boon_version, message, retryable, failed_at`. Re-runs skip parsed IDs and non-retryable failures (`--retry-failed`
 overrides this).
 
+### Opt-in macro tables (`--extract-macro`, default off)
+
+`collect.py --extract-macro` (or `run_stage2(extract_macro=True)`) also loads boon 0.19's `objectives, mid_boss, urn,
+rift, flex_slots, sinners_sacrifice` datasets and `summary()["gold_sources"]`. Without the flag none of them are loaded
+and the five tables above stay byte-for-byte identical (checked on a real replay); the sink only creates the macro
+directories when a frame carries them.
+
+| table | grain | notes |
+|---|---|---|
+| `soul_events` | player × game snapshot (every 3–5 min + end) × source | cumulative `gold`, `gold_orbs`, `kills`, `damage` per `source_name` (`k_eLaneCreeps`, `k_eNeutrals`, `k_ePlayers`, `k_eBreakable`, `k_eBosses`, `k_eTeamBonus`, `k_eDenies`, …); never sum across snapshots |
+| `objective_events` | event | `source` ∈ `objectives` (`walker/barracks/shrine/patron/mid_boss_destroyed`, `patron_phase`), `mid_boss` (spawned/killed/picked_up …), `urn`, `rift` (announce/active/captured/expired), `flex_slots` (`flex_slot_unlocked`), `sinners_sacrifice` (spawned/reset/`payout` = first hit to ≤ 1 HP; the jar floors at 1 HP) |
+| `player_macro_1hz` | player × second | unspent `souls`, `spent_souls`, `level`, `has_ultimate_trained`, `ultimate_cooldown_start/end` (engine time), `in_regen_zone`, `in_item_shop`, `has_rejuvenator`, `barrier`, `boon_count` (all-null in cv 6897, logged) |
+
+Not available in boon 0.19.0: per-tick **stamina** (only capacity via `calculate_hero_stats`; StaminaConsumed messages
+are not surfaced), so there is no stamina column.
+
 ### Zero raw storage
 
 The HTTP body is decompressed as it streams, straight into `/dev/shm/dlcollect-*/<id>.dem`; the compressed bytes are
@@ -119,7 +135,7 @@ Invalid or missing taxonomy records fall back to a deterministic keyword heurist
 Attribution is upserted on `(match_id, account_id, item_id, buy_time_s)`, and re-exports skip ingested keys.
 `--haiku-model/--sonnet-model` are the model labels written into the job names. Attribution defaults to `--stage2-only`: only buys from matches with replay telemetry (incoming damage by attacker/type, CC seconds, 5-min trade-efficiency shift around the buy, over all fights, pro- or enemy-initiated), because Stage-1-only packets lack that evidence (~1,800 batches for little signal); `--include-stage1` widens it. `--hero a,b` restricts to heroes in your pool. Packets are ordered telemetry → unusual-for-hero → EQS → buy time, so any `--limit N` slice is the highest-value plays.
 
-**Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary` are overridable and are vocab-checked. A key that matches no name/class_name/id in `patch_assets/<cv>/items.json` (or matches a non-shop item) prints `WARNING taxonomy override key …` to stderr and is skipped. Current overrides: Ethereal Shift, Knockdown; the lockdown escape counters Extra Stamina (T1), Kinetic Dash (T2), Stamina Mastery (T3; class `upgrade_superior_stamina`, there is no "Superior Stamina" shop name) and Warp Stone (T3), all `is_reactive_counter: true` with `hard_cc_lockdown`; and pinned T1 reactive counters Rebuttal and Rusted Barrel.
+**Manual taxonomy fixes** live in the version-controlled `dlanalyze/taxonomy_overrides.json` (keys = item name/class/id, `all` or `by_cv`), merged over `item_taxonomy.json` on every regenerate and every load, each applied override logged (`[taxonomy] override cv … · Ethereal Shift: …`). Only `counter_buckets, is_reactive_counter, execution_tax, mechanics_summary, team_redundancy` are overridable and are vocab-checked. A key that matches no name/class_name/id in `patch_assets/<cv>/items.json` (or matches a non-shop item) prints `WARNING taxonomy override key …` to stderr and is skipped. Current overrides: Ethereal Shift, Knockdown; the lockdown escape counters Extra Stamina (T1), Kinetic Dash (T2), Stamina Mastery (T3; class `upgrade_superior_stamina`, there is no "Superior Stamina" shop name) and Warp Stone (T3), all `is_reactive_counter: true` with `hard_cc_lockdown`; and pinned T1 reactive counters Rebuttal and Rusted Barrel.
 
 ### Post-download workflow (once `dlcollect-stage2` finishes all 105 replays)
 
@@ -304,3 +320,45 @@ It prints five sections:
    * Item-spike flips need the sample floors (`[S2]` ≥ 8 fights (unbiased), `[S1]` ≥ 15 matches, in BOTH the pre-
      and post-item buckets), an effect size `|Δ| ≥ 0.08`, and a colour change. Anything else is shown dimmed as
      `suppressed (reason)` (`flips_suppressed` in `--json`).
+
+## Late-2026 modelling layer
+
+All of it is computed from existing Stage 1 / Stage 2 files and `patch_assets/<cv>`; `uv run analyze.py validate`
+prints the checks in one JSON screen.
+
+* **Game constants** (`dlanalyze/gamedata.py`, verified on cv 6897): Boon curve from `heroes.json level_info` (Boon =
+  level − 1; the ultimate unlocks at 3,200 souls = Boon 7); the 4,800 category spike from `cost_bonuses`; item
+  slot/tier/cost/active/components from `items.json`. Key abilities (`dlanalyze/key_abilities.json`, regenerate with
+  `analyze.py key-abilities`) = every hero's ultimate + signatures whose damage events are followed by hard-CC onset
+  ≥ 40% of the time (n ≥ 30) — abilities that never deal damage (e.g. pure-CC ults) cannot be detected this way.
+* **Shop state** (`item_spend.parquet`, `spike_timing.parquet`): running W/V/S spend of owned items per buy
+  (upgrades consume components; sells/consumes applied before same-tick buys), `crosses_4800_spike`, actives and
+  occupied slots. New attribution packets carry a `SHOP CONTEXT` line and `investment_spike_filler`; existing
+  attributions keep a null.
+* **Section 2 guardrail**: primary 4.8k category + median minute (neighbourhood, else hero pool), `✓ helps 4.8k` /
+  `⚠ off-color pre-4.8k` for counters within 2 m of it, a 4-active cap warning, and slot pressure (expected held
+  items at the first-Flex proxy — median first sustained 10th-slot buy per team — over 9 base slots). Ally
+  redundancy: `--allies` / `--ally-items`, plus `team_redundancy` tags (`diminishing`, `shared_utility`) in
+  `taxonomy_overrides.json`.
+* **Fight zones** (`data/map_assets/city_never_sleeps.json`, asset-API objective positions shifted (−1075, +1075) to
+  the replay frame and checked against non-hero deaths): encounters get `fight_zone` ∈ `base_patron > enemy_walker >
+  ally_walker > midboss > rift_bridge (≥ 10:00) > open_map` from the pair midpoint, and `team_nw_diff`. Section 5
+  `--zone all|open_map|objective`; `zone_breakdown` in `--json`; `⚠ walker-inflated` when the open-map verdict is
+  weaker than the all-zones one.
+* **Boon & cooldowns**: encounters get `pro_boon, enemy_boon, boon_diff, pro_ult_unlocked, enemy_ult_unlocked` and
+  `enemy_last_key_ability_id, secs_since_enemy_key_cd, enemy_key_cd_used_30s`. Section 5 splits < 10:00 fights
+  pre/post enemy ult (a flip needs n ≥ 8 each side and |Δ| ≥ 0.08). Cooldown-Wait Rules: among winning pro-initiated
+  fights, the share starting ≤ 30 s after an enemy key cast vs that window's exposure — needs ≥ 10 winning engages,
+  lift ≥ 1.5, z ≥ 2, ≥ 3 post-cast wins and a post-cast engage win rate ≥ the rest + 5 pp.
+* **Pos**: `team_nw_rank_10m/15m` (replay net worth; Stage 1 proxy = owned-item value at t + 60 s, Spearman ≈ 0.72
+  vs replay rank), `pos_bucket` core (1–3) / utility (4–6). EQS souls/min is z-scored within (hero, Pos bucket);
+  `eqs_unadj` keeps the old score. Section 4 Pos readout and `--pos core|utility|1-6`.
+* **Farming** (`analyze.py farming` → `farming_benchmarks.parquet`, `farming_players.parquet`): net worth and souls
+  per minute 1–25, idle minutes (alive, out of combat ±5 s, no soul gain), longest idle streak, and after 10:00 the
+  share of out-of-combat lane time with 0/1/2+ teammates within 30/45 m (lane = ≤ 25 m from a lane polyline) —
+  p25/p50/p75 of high-EQS players per hero × Pos bucket. `query.py --show-farming` prints the table.
+* **Self-diff** (`self_diff.py --replay <dem> | --match-id <id> --hero <Hero> [--pos] [--json]`): parses locally with
+  the collector's extractor (macro on), then diffs soul pace 5–20 m, idle/crowding, 4.8k timing vs the matchup
+  neighbourhood, counter windows (targeted or ≥ 35% neighbourhood pick; late = > median + 2 m; a same-bucket buy
+  counts as covered), fight trade overall / open map / objective zones and isolated deaths against the hero's high-EQS
+  players. Writes nothing.

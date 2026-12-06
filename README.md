@@ -32,12 +32,17 @@ uv run collect.py --max-demos 100 --workers 3   # full run (idempotent, resumabl
 uv run collect.py prioritize --tier-a "Victor"  # reorder the Stage 2 queue around a hero pool
 
 # Analysis
-uv run analyze.py all                           # taxonomy → telemetry → EQS → attribution ingest
+uv run analyze.py all                           # taxonomy → items → telemetry → EQS → farming → attribution ingest
 uv run analyze.py status                        # progress, ETA and attribution backlog
+uv run analyze.py validate                      # 4.8k spend / fight zones / Boon / Pos / cooldown-rule checks
+
+# Self-review of one game (local .dem or a landed match) vs high-EQS benchmarks
+uv run self_diff.py --replay ~/Downloads/<id>.dem --hero Dynamo
 
 # Query
 uv run query.py --hero Haze --enemies "Seven,Abrams,Lady Geist,Warden,Dynamo,Vindicta" \
-    --lane Seven,Abrams --fed "Seven:Toxic Bullets+Unstoppable" --state even
+    --lane Seven,Abrams --fed "Seven:Toxic Bullets+Unstoppable" --state even \
+    --allies "Shiv,Warden" [--zone open_map] [--pos core] [--show-farming]
 ```
 
 Run any command with `--help` to see all of its options. By default, collection starts from the patch cutoff
@@ -48,4 +53,7 @@ Run any command with `--help` to see all of its options. By default, collection 
 - The analysis layer makes no direct LLM API calls. The taxonomy and attribution steps write job files for Claude
   Code subagents to process. `analyze.py … --ingest` then validates the results and stores them.
 - Manual taxonomy corrections live in `dlanalyze/taxonomy_overrides.json`.
+- `--extract-macro` (collector, off by default) additionally writes `soul_events`, `objective_events` and
+  `player_macro_1hz`; default runs keep the exact five-table Stage 2 schema.
+- Map zones, radii and objective timers live in the version-controlled `data/map_assets/city_never_sleeps.json`.
 - `docs/REFERENCE.md` documents the data model, metric definitions, validation rules and Stage 0 findings.
