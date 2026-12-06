@@ -35,6 +35,11 @@ from .sink import Sink
 BOON_VERSION = importlib.metadata.version("boon-deadlock")
 warnings.filterwarnings("ignore", message="Sortedness of columns cannot be checked")
 EVENT_DATASETS = ("kills", "damage", "item_purchases", "active_modifiers", "ability_upgrades")
+# opt-in (`--extract-macro`): boon 0.19 datasets for macro / economy analysis. Never loaded on default runs, so the
+# five core tables above stay byte-for-byte schema-identical for active and resumed collections.
+MACRO_DATASETS = ("objectives", "mid_boss", "urn", "rift", "flex_slots", "sinners_sacrifice")
+MACRO_TICK_COLS = ("souls", "spent_souls", "boon_count", "level", "has_ultimate_trained", "ultimate_cooldown_start",
+                   "ultimate_cooldown_end", "in_regen_zone", "in_item_shop", "has_rejuvenator", "barrier")
 
 SCHEMAS: dict[str, dict[str, pl.DataType]] = {
     "matches": {
@@ -57,6 +62,31 @@ SCHEMAS: dict[str, dict[str, pl.DataType]] = {
     "ability_events": {
         "match_id": pl.UInt64, "account_id": pl.UInt32, "hero_id": pl.UInt8, "t_sec": pl.Float32,
         "ability_id": pl.UInt32, "level": pl.UInt8,
+    },
+}
+
+
+MACRO_SCHEMAS: dict[str, dict[str, pl.DataType]] = {
+    # summary()["gold_sources"]: cumulative souls per player × post-match snapshot × source (troopers, haunts /
+    # neutrals, crates / breakables, boss, urn, kills, …), as recorded by the game. Do not sum across snapshots.
+    "soul_events": {
+        "match_id": pl.UInt64, "t_sec": pl.Float32, "account_id": pl.UInt32, "hero_id": pl.UInt8,
+        "source_id": pl.Int32, "source_name": pl.String, "gold": pl.Int64, "gold_orbs": pl.Int64, "kills": pl.Int64,
+        "damage": pl.Int64,
+    },
+    # walker / barracks / shrine / patron / mid_boss destruction + patron phase changes, mid-boss lifecycle
+    # (Rejuvenator), Soul Urn, Unstable Rift, Flex-slot unlocks, Sinner's Sacrifice spawn/reset/payout
+    "objective_events": {
+        "match_id": pl.UInt64, "t_sec": pl.Float32, "source": pl.String, "event": pl.String, "team": pl.Int8,
+        "lane": pl.Int8, "hero_id": pl.UInt8, "account_id": pl.UInt32, "x": pl.Float32, "y": pl.Float32,
+        "z": pl.Float32, "value": pl.Float64, "detail": pl.String,
+    },
+    # per-second extras from player_ticks (unspent souls, Boon count, ult cooldown in engine time, regen zone …)
+    "player_macro_1hz": {
+        "match_id": pl.UInt64, "t_sec": pl.UInt16, "account_id": pl.UInt32, "souls": pl.Int32, "spent_souls": pl.Int32,
+        "boon_count": pl.Int16, "level": pl.Int16, "has_ultimate_trained": pl.Boolean,
+        "ultimate_cooldown_start": pl.Float32, "ultimate_cooldown_end": pl.Float32, "in_regen_zone": pl.Boolean,
+        "in_item_shop": pl.Boolean, "has_rejuvenator": pl.Boolean, "barrier": pl.Float32,
     },
 }
 
@@ -184,7 +214,7 @@ def _sec(secs: np.ndarray, ticks: pl.Series) -> np.ndarray:
     return secs[np.clip(ticks.to_numpy(), 0, len(secs) - 1)]
 
 
-def extract(demo, ctx: MatchContext) -> dict[str, pl.DataFrame]:
+def extract(demo, ctx: MatchContext, macro: bool = False) -> dict[str, pl.DataFrame]:
     mid = demo.match_id
     if mid is not None and int(mid) != ctx.match_id:
         raise StageError("extract", f"demo match_id {mid} != expected {ctx.match_id}")
@@ -340,8 +370,121 @@ def extract(demo, ctx: MatchContext) -> dict[str, pl.DataFrame]:
     out = {"matches": matches, "item_events": items, "combat_events": combat, "state_1hz": state,
            "ability_events": abilities}
     frames = {t: out[t].select([pl.col(c).cast(dt) for c, dt in SCHEMAS[t].items()]) for t in SCHEMAS}
+    if macro:
+        frames |= extract_macro(demo, ctx, secs, grid, hero_to_acc, hero_to_team)
     frames["_diag"] = diag  # not persisted; logged per match
     return frames
+
+
+def _conform(df: pl.DataFrame, table: str) -> pl.DataFrame:
+    sch = MACRO_SCHEMAS[table]
+    return df.select([(pl.col(c) if c in df.columns else pl.lit(None)).cast(dt).alias(c) for c, dt in sch.items()])
+
+
+def _first_col(df: pl.DataFrame, *names: str) -> str | None:
+    return next((n for n in names if n in df.columns), None)
+
+
+def extract_macro(demo, ctx: MatchContext, secs: np.ndarray, grid: pl.DataFrame, hero_to_acc: dict,
+                  hero_to_team: dict) -> dict[str, pl.DataFrame]:
+    """Opt-in macro tables. Every dataset is optional: a missing dataset/column yields empty rows + a `_macro_diag`
+    note instead of failing the replay. Stamina is not extracted: boon 0.19 exposes no per-tick stamina value
+    (only `calculate_hero_stats` stamina *capacity*); StaminaConsumed user messages are not surfaced as a dataset."""
+    out, diag = {}, {}
+    tsec = lambda col: pl.col(col).map_batches(lambda t: pl.Series(_sec(secs, t)), return_dtype=pl.Float64)  # noqa: E731
+    acc = lambda col: pl.col(col).cast(pl.Int64).replace_strict(hero_to_acc, default=None, return_dtype=pl.Int64)  # noqa: E731
+    mid = pl.lit(ctx.match_id)
+    # soul economy by source
+    try:
+        gs = demo.summary()["gold_sources"]
+        tcol = _first_col(gs, "snapshot_time_s", "time_s", "game_time_s", "sample_time_s")
+        sid = _first_col(gs, "steam_id")
+        gs = gs.with_columns(match_id=mid,
+                             t_sec=pl.col(tcol) if tcol else pl.lit(None, pl.Float64),
+                             account_id=(pl.col(sid).cast(pl.Int64) - STEAM64_BASE) if sid else acc("hero_id"))
+        out["soul_events"] = _conform(gs, "soul_events")
+    except Exception as e:  # noqa: BLE001
+        diag["soul_events"] = f"{type(e).__name__}: {e}"[:200]
+        out["soul_events"] = _conform(pl.DataFrame(), "soul_events")
+    # objective-style events
+    rows = []
+    try:
+        demo.load(*MACRO_DATASETS)
+    except Exception as e:  # noqa: BLE001
+        diag["load"] = f"{type(e).__name__}: {e}"[:200]
+
+    def add(df: pl.DataFrame, **cols) -> None:
+        if df is not None and df.height:
+            rows.append(_conform(df.with_columns(match_id=mid, **cols), "objective_events"))
+
+    def ds(name: str) -> pl.DataFrame | None:
+        try:
+            return getattr(demo, name)
+        except Exception as e:  # noqa: BLE001
+            diag[name] = f"{type(e).__name__}: {e}"[:200]
+            return None
+
+    ob = ds("objectives")
+    if ob is not None and ob.height:
+        ob = ob.sort("tick")
+        key = [c for c in ("entity_id", "entity_serial") if c in ob.columns]
+        dead = ob.filter(pl.col("health") <= 0).group_by(key).agg(pl.all().first()) if key else ob.head(0)
+        add(dead, t_sec=tsec("tick"), source=pl.lit("objectives"),
+            event=pl.concat_str([pl.col("objective_type"), pl.lit("_destroyed")]), team=pl.col("team_num"),
+            lane=pl.col("lane"), value=pl.col("max_health"))
+        if "phase" in ob.columns:
+            ph = ob.filter(pl.col("objective_type") == "patron").with_columns(
+                chg=pl.col("phase") != pl.col("phase").shift(1).over(key or None)).filter(pl.col("chg").fill_null(True))
+            add(ph, t_sec=tsec("tick"), source=pl.lit("objectives"), event=pl.lit("patron_phase"),
+                team=pl.col("team_num"), value=pl.col("phase"), detail=pl.col("phase").cast(pl.String))
+    mb = ds("mid_boss")
+    add(mb, t_sec=tsec("tick"), source=pl.lit("mid_boss"), event=pl.col("event"), team=pl.col("team_num"))
+    urn = ds("urn")
+    if urn is not None and urn.height:
+        add(urn, t_sec=tsec("tick"), source=pl.lit("urn"), event=pl.col("event"), team=pl.col("team_num"),
+            hero_id=pl.col("hero_id"), account_id=acc("hero_id"))
+    rf = ds("rift")
+    if rf is not None and rf.height:
+        for ev, col in (("announce", "announce_tick"), ("active", "active_tick"), ("captured", "capture_tick"),
+                        ("expired", "expire_tick")):
+            if col in rf.columns:
+                add(rf.filter(pl.col(col).is_not_null()), t_sec=tsec(col), source=pl.lit("rift"), event=pl.lit(ev),
+                    team=pl.col("winning_team"), lane=pl.col("lane"), value=pl.col("rift_num"))
+    fs = ds("flex_slots")
+    add(fs, t_sec=tsec("tick") if fs is not None and fs.height else pl.lit(None), source=pl.lit("flex_slots"),
+        event=pl.lit("flex_slot_unlocked"), team=pl.col("team_num") if fs is not None and fs.height else pl.lit(None))
+    ss = ds("sinners_sacrifice")
+    if ss is not None and ss.height:
+        life = ss.filter(pl.col("event").is_in(["spawned", "reset"]))
+        add(life, t_sec=tsec("tick"), source=pl.lit("sinners_sacrifice"), event=pl.col("event"),
+            team=pl.col("team_num"))
+        # the jar's health floors at 1 (cv 6897): payout = first hit that brings an entity to ≤ 1 HP
+        ek = [c for c in ("entity_id", "entity_serial") if c in ss.columns]
+        paid = ss.filter((pl.col("event") == "hit") & (pl.col("health") <= 1)).sort("tick")
+        paid = paid.unique(ek, keep="first", maintain_order=True) if ek else paid
+        add(paid, t_sec=tsec("tick"), source=pl.lit("sinners_sacrifice"), event=pl.lit("payout"),
+            team=pl.col("team_num"), hero_id=pl.col("attacker_hero_id"), account_id=acc("attacker_hero_id"),
+            value=pl.col("damage"))
+    out["objective_events"] = (pl.concat(rows, how="vertical_relaxed") if rows
+                               else _conform(pl.DataFrame(), "objective_events"))
+    # per-second extras
+    try:
+        snap = demo.snapshots("player_ticks", ticks=grid["tick"].to_list())
+        have = [c for c in MACRO_TICK_COLS if c in snap.columns]
+        pm = (snap.select("tick", pl.col("hero_id").cast(pl.Int64), *have).join(grid, on="tick")
+              .with_columns(match_id=mid, account_id=acc("hero_id")))
+        out["player_macro_1hz"] = _conform(pm, "player_macro_1hz")
+        missing = sorted(set(MACRO_TICK_COLS) - set(have))
+        if missing:
+            diag["player_macro_1hz_missing"] = missing
+        empty = [c for c in have if pm[c].null_count() == pm.height]
+        if empty:  # e.g. boon_count is never populated in cv 6897 replays (Boon = f(net worth), see dlanalyze)
+            diag["player_macro_1hz_all_null"] = empty
+    except Exception as e:  # noqa: BLE001
+        diag["player_macro_1hz"] = f"{type(e).__name__}: {e}"[:200]
+        out["player_macro_1hz"] = _conform(pl.DataFrame(), "player_macro_1hz")
+    out["_macro_diag"] = pl.DataFrame({"note": [f"{k}: {v}" for k, v in diag.items()]}, schema={"note": pl.String})
+    return out
 
 
 def _reconcile_inventory(inv: pl.DataFrame, items: pl.DataFrame, comps: pl.DataFrame,
@@ -446,13 +589,13 @@ def make_tmp_dirs() -> tuple[Path | None, Path]:
 
 
 def process_one(row: dict, ctx: MatchContext, client: PoliteClient, shm: Path | None, disk: Path,
-                touched: set[Path]) -> dict[str, pl.DataFrame]:
+                touched: set[Path], macro: bool = False) -> dict[str, pl.DataFrame]:
     paths = [d / f"{ctx.match_id}{ext}" for d in filter(None, (shm, disk)) for ext in (".dem.bz2", ".dem")]
     try:
         dem = download_demo(client, row["demo_url"], ctx.match_id, shm, disk, touched)
         try:
             demo = boon.Demo(str(dem), preload=False)
-            return extract(demo, ctx)
+            return extract(demo, ctx, macro=macro)
         except StageError:
             raise
         except (boon.InvalidDemoError, boon.DemoHeaderError, boon.DemoInfoError, boon.DemoMessageError) as e:
@@ -469,7 +612,8 @@ def process_one(row: dict, ctx: MatchContext, client: PoliteClient, shm: Path | 
 
 def run_stage2(*, shortlist: pl.DataFrame, players: pl.DataFrame, sink: Sink, workers: int, max_demos: int,
                ctx_factory: Callable[[dict], MatchContext], retry_failed: bool, log,
-               replay_interval: float = 1.0, skip_ids: set[int] | None = None) -> Stage2Stats:
+               replay_interval: float = 1.0, skip_ids: set[int] | None = None,
+               extract_macro: bool = False) -> Stage2Stats:
     st = Stage2Stats()
     done = sink.processed_ids() | (skip_ids or set())
     failed = sink.failed()
@@ -497,7 +641,8 @@ def run_stage2(*, shortlist: pl.DataFrame, players: pl.DataFrame, sink: Sink, wo
                 while queue and len(running) < workers:
                     r = queue.pop(0)
                     ctx = ctx_factory(r)
-                    running[pool.submit(process_one, r, ctx, client, shm, disk, touched)] = (r, ctx, time.time())
+                    running[pool.submit(process_one, r, ctx, client, shm, disk, touched, extract_macro)] = (
+                        r, ctx, time.time())
 
             submit()
             while running:
@@ -508,6 +653,9 @@ def run_stage2(*, shortlist: pl.DataFrame, players: pl.DataFrame, sink: Sink, wo
                     try:
                         frames = fut.result()
                         diag = frames.pop("_diag", {})
+                        mdiag = frames.pop("_macro_diag", None)
+                        if mdiag is not None and mdiag.height:
+                            log(f"[stage2] macro {ctx.match_id}: " + "; ".join(mdiag["note"].to_list())[:300])
                         st.diag[ctx.match_id] = diag
                         sink.add(ctx.client_version, frames)
                         st.parsed += 1

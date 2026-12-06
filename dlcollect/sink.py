@@ -9,12 +9,17 @@ from pathlib import Path
 import polars as pl
 
 TABLES = ["matches", "item_events", "combat_events", "state_1hz", "ability_events"]
+# written only when a replay was extracted with --extract-macro (frames carry them); default runs never create them
+MACRO_TABLES = ["soul_events", "objective_events", "player_macro_1hz"]
 SORT_KEYS = {
     "matches": ["match_id"],
     "item_events": ["match_id", "account_id", "t_sec"],
     "combat_events": ["match_id", "t_sec"],
     "state_1hz": ["match_id", "account_id", "t_sec"],
     "ability_events": ["match_id", "account_id", "t_sec"],
+    "soul_events": ["match_id", "account_id", "t_sec"],
+    "objective_events": ["match_id", "t_sec"],
+    "player_macro_1hz": ["match_id", "account_id", "t_sec"],
 }
 FAILED_SCHEMA = {
     "match_id": pl.UInt64, "error_type": pl.String, "http_status": pl.Int32, "boon_version": pl.String,
@@ -60,9 +65,12 @@ class Sink:
 
     # ---- buffering ---------------------------------------------------------
     def add(self, client_version: int, frames: dict[str, pl.DataFrame]) -> None:
-        part = self._buf.setdefault(client_version, {t: [] for t in TABLES})
+        part = self._buf.setdefault(client_version, {t: [] for t in TABLES + MACRO_TABLES})
         for t in TABLES:
             part[t].append(frames[t])
+        for t in MACRO_TABLES:
+            if t in frames:
+                part[t].append(frames[t])
         self._pending += 1
         if self._pending >= self.flush_every:
             self.flush()
@@ -77,7 +85,7 @@ class Sink:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
         for cv, part in self._buf.items():
             name = f"part-{stamp}-{uuid.uuid4().hex[:8]}.parquet"
-            for t in TABLES[1:] + TABLES[:1]:
+            for t in TABLES[1:] + MACRO_TABLES + TABLES[:1]:
                 if part[t]:
                     df = pl.concat(part[t], how="vertical_relaxed").sort(SORT_KEYS[t])
                     _write(df, self.root / t / f"client_version={cv}" / name)
@@ -87,7 +95,7 @@ class Sink:
     def compact(self) -> int:
         """Merge each partition's part files into a single file. Returns partitions rewritten."""
         n = 0
-        for t in TABLES:
+        for t in TABLES + MACRO_TABLES:
             for pdir in sorted((self.root / t).glob("client_version=*")):
                 parts = sorted(pdir.glob("part-*.parquet"))
                 if len(parts) <= 1:
