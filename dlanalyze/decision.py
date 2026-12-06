@@ -916,6 +916,8 @@ class Engine:
         play, play_meta = self.playstyle(nb, q, allrows)
         cd_rules, cd_weak = self.cooldown_wait(self.s2_encounters(q), q.enemies)
         farm = F.hero_summary(q.hero, q.pos if q.pos in ("core", "utility") else "all")
+        from . import diagnose as D                      # local import: diagnose uses Engine lazily
+        fail = D.failure_modes(self, q, allrows)
         return {"query": {"hero": self.hname(q.hero), "enemies": [self.hname(h) for h in q.enemies],
                           "lane": [self.hname(h) for h in q.lane],
                           "fed": {self.hname(h): [self.iname(i) for i in v] for h, v in q.fed.items()},
@@ -927,7 +929,7 @@ class Engine:
                 "shop_guardrails": guard,
                 "unusual": self.unusual(nb, q), "playstyle": play, "playstyle_replay_nb": play_meta,
                 "pos_readout": self.pos_readout(nb, q), "farming": farm,
-                "engage_avoid": ea, "engage_baseline": ea_base,
+                "engage_avoid": ea, "engage_baseline": ea_base, "failure_modes": fail,
                 "cooldown_wait": {"rules": cd_rules, "candidates_below_threshold": cd_weak,
                                   "criteria": {"min_winning_engages": CD_WAIT_MIN_N, "min_lift": CD_WAIT_MIN_LIFT,
                                                "min_z": CD_WAIT_MIN_Z, "min_win_rate_gain": CD_WAIT_MIN_WR_GAIN,

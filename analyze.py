@@ -12,6 +12,8 @@ Claude Code harness subagents answer, then `ingest` validates the agents' JSON. 
     uv run analyze.py status                       # collector progress/ETA, indexing + attribution backlog per hero
     uv run analyze.py validate                     # item-spend / zone / Boon / Pos / cooldown-wait validation report
     uv run analyze.py key-abilities                # re-derive key_abilities.json (ultimates + empirical CC)
+    uv run analyze.py diagnose --match-id N --hero Shiv [--json] [--explain-export]   # loss / low-EQS autopsy
+    uv run analyze.py diagnose --explain-ingest    # validate harness post-mortems → postmortems.parquet
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import time
 
 from dlanalyze import attribution as A
 from dlanalyze import config as C
+from dlanalyze import diagnose as D
 from dlanalyze import farming as F
 from dlanalyze import gamedata as G
 from dlanalyze import io
@@ -65,6 +68,23 @@ def cmd_items(a) -> None:
 
 def cmd_farming(a) -> None:
     F.run(log=log)
+
+
+def cmd_diagnose(a) -> None:
+    if a.explain_ingest:
+        D.ingest_postmortems(log=log)
+        return
+    if a.match_id is None or not a.hero:
+        raise SystemExit("diagnose needs --match-id and --hero (or --explain-ingest)")
+    d = D.diagnose_match(a.match_id, io.resolve_hero(a.hero))
+    if a.json:
+        print(json.dumps(d, indent=1, default=str, ensure_ascii=False))
+    else:
+        D.render(d)
+    if a.explain_export:
+        p = D.export_postmortem(d, a.model)
+        print(f"post-mortem job: {p}", file=sys.stderr)
+        _print_jobs([p], a.model)
 
 
 def cmd_validate(a) -> None:
@@ -221,6 +241,7 @@ def cmd_all(a) -> None:
     log(f"[taxonomy] cv {cv} (hero priors blended with telemetry): {T.run(cv, TL.empirical_hero_threats())}")
     cmd_score(a)
     cmd_farming(a)
+    D.build(log=log)
     if any(A.JOB_DIR.glob("attr_*.json")):
         A.ingest(log=log)
 
@@ -242,6 +263,16 @@ def main(argv=None) -> int:
         fn=cmd_farming)
     sub.add_parser("validate", help="validation report for items / zones / Boon / Pos / cooldown-wait").set_defaults(
         fn=cmd_validate)
+    t = sub.add_parser("diagnose", help="single-match loss / low-EQS autopsy (+ grounded post-mortem jobs)")
+    t.add_argument("--match-id", type=int)
+    t.add_argument("--hero")
+    t.add_argument("--json", action="store_true")
+    t.add_argument("--explain-export", action="store_true", help="write a Post-Mortem Evidence Packet job")
+    t.add_argument("--explain-ingest", action="store_true", help="validate + store harness post-mortem results")
+    t.add_argument("--model", default="sonnet", help="harness model label for the post-mortem job")
+    t.set_defaults(fn=cmd_diagnose)
+    sub.add_parser("diagnose-build", help="deaths.parquet + diag_players.parquet").set_defaults(
+        fn=lambda a: D.build(log=log))
     t = sub.add_parser("key-abilities", help="re-derive dlanalyze/key_abilities.json from landed replays")
     t.add_argument("--dry-run", action="store_true")
     t.set_defaults(fn=cmd_key_abilities)
@@ -268,7 +299,7 @@ def main(argv=None) -> int:
     t.add_argument("--no-heroes", action="store_true", help="skip the per-hero backlog table (faster)")
     t.set_defaults(fn=cmd_status)
     sub.add_parser("jobs", help="list job files without results").set_defaults(fn=cmd_jobs)
-    t = sub.add_parser("all", help="taxonomy ingest → items → telemetry → EQS → farming → attribution ingest")
+    t = sub.add_parser("all", help="taxonomy ingest → items → telemetry → EQS → farming → deaths → attribution ingest")
     t.add_argument("--cv", type=int)
     t.add_argument("--rebuild", "--force-telemetry", dest="rebuild", action="store_true",
                    help="drop the telemetry cache and recompute every landed Stage 2 match")

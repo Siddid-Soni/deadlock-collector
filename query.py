@@ -267,6 +267,32 @@ def render(res: dict, show_farming: bool = False) -> None:
               f"flips compare fights before 10:00 by whether the enemy had 3,200 souls (Boon 7 ultimate), ≥8 fights each "
               f"side. zone check = verdict recomputed without Walker / Unstable Rift windows (vs the same-scope "
               f"baseline); --zone open_map|objective restricts the whole section.[/]")
+    render_pitfalls(con, res.get("failure_modes"), q["hero"])
+
+
+def render_pitfalls(con, fm: dict | None, hero: str) -> None:
+    """Section 6 · Pitfalls (Why Pros Tank Here): low-EQS (z ≤ −0.5) vs high-EQS (z ≥ +0.5) similar games."""
+    if not fm:
+        return
+    th = fm["thresholds"]
+    s2 = fm.get("stage2") or {}
+    con.rule(f"[bold]6 · Pitfalls (Why Pros Tank Here)[/] — {fm['n_low']} similar low-EQS {hero} games (EQS ≤ "
+             f"{th['low_eqs']}) vs {fm['n_high']} high-EQS (≥ {th['high_eqs']}); replayed {s2.get('n_low', 0)} vs "
+             f"{s2.get('n_high', 0)}")
+    if fm.get("suppressed"):
+        con.print(f"[dim]suppressed: {fm['suppressed']}[/]")
+        return
+    for b in fm["bullets"]:
+        con.print(f"  • {escape(b['text'])}")
+    if not fm["bullets"]:
+        con.print("  [dim]no failure signal clears its threshold (low-EQS games look like high-EQS ones on items, "
+                  "spike timing and replayed behaviour)[/]")
+    hl = fm.get("high_eqs_losses")
+    lr = (f"loss rate low-EQS {fm['low_loss_rate']:.0%} vs high-EQS {fm['high_loss_rate']:.0%}"
+          if fm.get("low_loss_rate") is not None and fm.get("high_loss_rate") is not None else "")
+    con.print(f"[dim]{lr}" + (f" · high-EQS losses n{hl['n']}: {hl['team_diff_share']:.0%} team diff" if hl else "")
+              + f" · signals need ≥ 5 low-EQS games; counter gap = reactive item ≥ 25% high-EQS pick that drops ≥ 15pp "
+                f"or comes ≥ 4 m later; trap = ≥ 12pp more common in low-EQS games (n ≥ 4) · --json failure_modes[/]")
 
 
 if __name__ == "__main__":
